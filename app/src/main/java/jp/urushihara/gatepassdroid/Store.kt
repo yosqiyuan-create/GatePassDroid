@@ -11,8 +11,11 @@ import org.json.JSONObject
  * pkg（パッケージID）は入力しない。repo の build.gradle、ダウンロードした APK、インストールの結果から自動で覚える。
  */
 data class AppEntry(val repo: String, val name: String, val pkg: String?, val owner: String? = null) {
-    /** 一覧の中で1つに決まる名前 */
-    val key: String get() = (owner?.lowercase() ?: "@") + "/" + repo.lowercase()
+    /** 一覧の中で1つに決まる名前（repo 名が分からない物はパッケージID で） */
+    val key: String get() = if (repo.isBlank()) "pkg:" + (pkg ?: "") else (owner?.lowercase() ?: "@") + "/" + repo.lowercase()
+
+    /** タブレットに入っていたので自動で足した物で、まだ repo 名が分からない */
+    val repoUnknown: Boolean get() = repo.isBlank()
 
     fun ownerOr(user: String): String = owner ?: user
 }
@@ -88,14 +91,47 @@ object Store {
     }
 
     fun remove(c: Context, key: String) {
-        save(c, apps(c).filterNot { it.key == key })
+        val list = apps(c)
+        // 自動で足した物を消した時は、次に自動で足し直さないように覚えておく
+        list.firstOrNull { it.key == key }?.pkg?.let { pkg ->
+            val d = dismissed(c).toMutableSet().apply { add(pkg) }
+            prefs(c).edit().putStringSet(KEY_DISMISSED, d).commit()
+        }
+        save(c, list.filterNot { it.key == key })
+    }
+
+    private const val KEY_DISMISSED = "dismissed_pkgs"
+
+    /** 一覧から消したアプリのパッケージID（自動では足さない） */
+    fun dismissed(c: Context): Set<String> = prefs(c).getStringSet(KEY_DISMISSED, emptySet()) ?: emptySet()
+
+    /** タブレットに入っていたアプリを自動で足す（repo 名はまだ分からない形で） */
+    fun addAuto(c: Context, entries: List<AppEntry>) {
+        if (entries.isEmpty()) return
+        save(c, apps(c) + entries)
+    }
+
+    /** repo 名が分かった時に入れる */
+    fun setRepo(c: Context, key: String, owner: String?, repo: String) {
+        val list = apps(c)
+        val u = user(c)
+        val o = if (owner == null || owner.equals(u, ignoreCase = true)) null else owner
+        // 同じ repo が既に一覧にあれば、自動で足した方は消す
+        val target = list.firstOrNull { it.key == key } ?: return
+        val dup = list.any { it !== target && it.repo.equals(repo, true) && it.ownerOr(u).equals(o ?: u, true) }
+        save(c, if (dup) list.filterNot { it.key == key } else list.map { if (it.key == key) it.copy(repo = repo, owner = o) else it })
     }
 
     /** パッケージ名が分かった時に覚えておく */
     fun setPackage(c: Context, key: String, pkg: String) {
         val list = apps(c)
         if (list.none { it.key == key && it.pkg != pkg }) return
-        save(c, list.map { if (it.key == key) it.copy(pkg = pkg) else it }, bump = false)
+        // 自動で足した同じアプリ（repo 名不明）があれば、そちらは消す（二重に並ばないように）
+        val dupAuto = list.any { it.repoUnknown && it.pkg == pkg && it.key != key }
+        val d = dismissed(c)
+        if (pkg in d) prefs(c).edit().putStringSet(KEY_DISMISSED, d - pkg).commit()
+        save(c, list.filterNot { it.repoUnknown && it.pkg == pkg && it.key != key }
+            .map { if (it.key == key) it.copy(pkg = pkg) else it }, bump = dupAuto)
     }
 
     /**

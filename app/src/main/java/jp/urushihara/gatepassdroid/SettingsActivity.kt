@@ -141,7 +141,7 @@ class SettingsActivity : Activity() {
         listBox.removeAllViews()
         for (e in Store.apps(this)) {
             val label = TextView(this).apply {
-                val where = "${e.ownerOr(Store.user(this@SettingsActivity))}/${e.repo}"
+                val where = if (e.repoUnknown) "repo名不明・${e.pkg}" else "${e.ownerOr(Store.user(this@SettingsActivity))}/${e.repo}"
                 text = "${e.name}（$where）"
                 textSize = 15f
                 setTextColor(Color.parseColor("#212121"))
@@ -214,6 +214,7 @@ class SettingsActivity : Activity() {
             ・ログとエラーはメイン画面の下に全文で出ます。「全コピー」でまとめてコピーできます。作業が終わると「終了」と出ます。
             ・追加した一覧とユーザー名は端末に保存され、ゲートパスを更新しても残ります。一覧から削除しても、端末のアプリ本体とデータは消えません。
             ・アプリの追加は、repo の URL（https://github.com/ユーザー名/repo名）を貼り付けるか、「ユーザー名/repo名」を入れて「追加」。Git Getter で取ったアプリもこれで入れられます。repo 名だけの時は、上の GitHub ユーザー名の repo を見ます。
+            ・タブレットに入っている漆原さんのアプリ（パッケージID が jp.urushihara. で始まる物）で一覧に無い物は、画面を開いた時と「更新を確認」の時に自動で一覧に足し、GitHub のユーザーの repo から repo 名を探して最新も確かめます。repo 名が分からない物は、入っているバージョンだけ出して、ログに「repo名が分かりません」と出します。自動で足した物を一覧から削除すると、次からは自動で足しません。
             ・パッケージID は入れなくて大丈夫です。repo の app/build.gradle(.kts) の applicationId、ダウンロードした APK、インストールの結果から自動で覚えます。分からない間は「未インストール」と出ます。
             ・「ダウンロード済みを探す」：端末のダウンロードフォルダの APK を新しい順に並べます（ファイル名・アプリ名・バージョン・ダウンロードした日時・大きさ、入っている時は入っているバージョン）。押すと Android のインストール画面が開きます。Android 11 以降は「すべてのファイルへのアクセス」、Android 10 以下は「ストレージ」の許可が要ります。許可しない時や見つからない時は「ファイルを選ぶ」で APK を選んで入れられます。
         """.trimIndent()

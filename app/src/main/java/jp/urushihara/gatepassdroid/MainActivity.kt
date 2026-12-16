@@ -130,7 +130,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.WHITE)
         }
 
-        // 上の帯：「ゲートパス by Urushihara v1.1.1」、その下に「更新を確認」「ダウンロード済みを探す」「設定」
+        // 上の帯：「ゲートパス by Urushihara v1.2.0」、その下に「更新を確認」「ダウンロード済みを探す」「設定」
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -360,7 +360,11 @@ class MainActivity : Activity() {
     }
 
     private fun render(r: Row) {
-        val where = if (r.entry.owner != null) "${r.entry.owner}/${r.entry.repo}" else r.entry.repo
+        val where = when {
+            r.entry.repoUnknown -> "repo名不明"
+            r.entry.owner != null -> "${r.entry.owner}/${r.entry.repo}"
+            else -> r.entry.repo
+        }
         r.nameView.text = if (r.entry.name != where) "${r.entry.name}（$where）" else r.entry.name
         val inst = when {
             r.installed != null -> r.installed!!
@@ -377,6 +381,7 @@ class MainActivity : Activity() {
         val lt = r.latest
         val hasUpdate = lt != null && r.installed != null && GitHub.isNewer(lt.version, r.installed!!)
         when {
+            r.entry.repoUnknown -> badgeStyle(r.badge, "repo名が分かりません", "#90A4AE")
             r.busy -> badgeStyle(r.badge, "作業中", "#1565C0")
             r.checking && lt == null -> badgeStyle(r.badge, "確認中", "#90A4AE")
             lt != null && lt.apks.isEmpty() -> badgeStyle(r.badge, "APKがありません", "#C62828")
@@ -399,13 +404,14 @@ class MainActivity : Activity() {
         val upToDate = lt != null && r.installed != null && !hasUpdate
         val noApk = lt != null && lt.apks.isEmpty()
         r.button.text = when {
+            r.entry.repoUnknown -> "repo名不明"
             r.busy -> "作業中…"
             noApk -> "APKがありません"
             r.installed == null -> "インストール"
             upToDate -> "最新です"
             else -> "更新"
         }
-        r.button.isEnabled = !r.busy && !upToDate && !noApk
+        r.button.isEnabled = !r.busy && !upToDate && !noApk && !r.entry.repoUnknown
 
         if (r.progressText != null) {
             r.bar.visibility = View.VISIBLE
@@ -436,22 +442,50 @@ class MainActivity : Activity() {
         checkingAll = true
         checkButton.isEnabled = false
         val user = Store.user(this)
-        val targets = rows.toList()
-        targets.forEach { it.checking = true; it.checkError = false; render(it) }
-        LogBook.add("更新を確認します（GitHub: $user、${targets.size}件）")
+        rows.forEach { it.checking = true; it.checkError = false; render(it) }
+        LogBook.add("更新を確認します（GitHub: $user）")
+        val appCtx = applicationContext
         Thread {
-            for (r in targets) {
+            // 1. 手で足した物のパッケージID を先に調べる（自動で足す物と二重にならないように）
+            for (e in Store.apps(appCtx)) {
+                if (e.pkg == null && !e.repoUnknown) {
+                    GitHub.findPackage(e.ownerOr(user), e.repo)?.let { Store.setPackage(appCtx, e.key, it) }
+                }
+            }
+            // 2. タブレットに入っている jp.urushihara.* で一覧に無い物を自動で足す
+            try {
+                AutoApps.addInstalled(appCtx).forEach { LogBook.add("自動で一覧に追加: ${it.name}（${it.pkg}）") }
+            } catch (e: Throwable) {
+                LogBook.error("入っているアプリを読めませんでした", e)
+            }
+            // 3. repo 名が分からない物は、GitHub のユーザーの repo から探す
+            for (e in Store.apps(appCtx).filter { it.repoUnknown && it.pkg != null }) {
                 try {
-                    val owner = r.entry.ownerOr(user)
-                    if (r.entry.pkg == null) {
-                        val pkg = GitHub.findPackage(owner, r.entry.repo)
-                        if (pkg != null) {
-                            Store.setPackage(this, r.entry.key, pkg)
-                            r.entry = r.entry.copy(pkg = pkg)
-                        }
+                    val repo = AutoApps.findRepo(user, e.pkg!!, e.name)
+                    if (repo != null) {
+                        Store.setRepo(appCtx, e.key, null, repo)
+                        LogBook.add("${e.name}（${e.pkg}）の repo 名が分かりました: $user/$repo")
                     }
-                    val rel = GitHub.latest(owner, r.entry.repo)
+                } catch (ex: Throwable) {
+                    LogBook.error("${e.name}（${e.pkg}）の repo 名を探せませんでした", ex)
+                }
+            }
+            val entries = Store.apps(appCtx)
+            main.post {
+                if (Store.changeCount != builtChangeCount) rebuildRows()
+                rows.forEach { it.checking = !it.entry.repoUnknown; it.checkError = false; render(it) }
+            }
+            // 4. 最新を確かめる
+            for (e in entries) {
+                if (e.repoUnknown) {
+                    LogBook.add("${e.name}（${e.pkg}）: 入っている ${installedVersion(e) ?: "なし"} / repo名が分かりません")
+                    continue
+                }
+                val owner = e.ownerOr(user)
+                try {
+                    val rel = GitHub.latest(owner, e.repo)
                     main.post {
+                        val r = rows.firstOrNull { it.entry.key == e.key } ?: return@post
                         r.latest = rel
                         r.checking = false
                         r.installed = installedVersion(r.entry)
@@ -473,13 +507,15 @@ class MainActivity : Activity() {
                             LogBook.add("エラー: APKがありません。" + noApkText(owner, r.entry, rel))
                         }
                     }
-                } catch (e: Throwable) {
+                } catch (ex: Throwable) {
                     main.post {
-                        r.checking = false
-                        r.checkError = true
-                        render(r)
+                        rows.firstOrNull { it.entry.key == e.key }?.let {
+                            it.checking = false
+                            it.checkError = true
+                            render(it)
+                        }
                     }
-                    LogBook.error("${r.entry.name}（${r.entry.ownerOr(user)}/${r.entry.repo}）の最新を確認できませんでした", e)
+                    LogBook.error("${e.name}（$owner/${e.repo}）の最新を確認できませんでした", ex)
                 }
             }
             main.post {
