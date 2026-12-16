@@ -5,7 +5,8 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- ダウンロードした APK のインストール画面を開く（最後の「インストール」は本人が押す） -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
-    <!-- 追加したアプリが入っているか・何の版かを見るため（Google Play には出さない個人用アプリ） -->
+    <!-- 入っているアプリを全部見るため（jp.urushihara. で始まるアプリの自動追加と、入っている版の表示）。
+         これが無いと Android 11 以降は一覧を隠す。Google Play には出さない個人用アプリ -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
     <!-- 「ダウンロード済みを探す」：ダウンロードフォルダの APK を探す（探すだけ。送ったり消したりしない）。
          Android 10 以下は「ストレージ」、Android 11 以降は APK が写真・動画ではないため「すべてのファイルへのアクセス」 -->
@@ -18,6 +19,8 @@
         <package android:name="jp.urushihara.mercolledroid" />
         <package android:name="jp.urushihara.datagura" />
         <package android:name="jp.urushihara.handdraw" />
+        <package android:name="jp.urushihara.dataguradroid" />
+        <package android:name="jp.urushihara.droidtoshokan" />
     </queries>
 
     <application

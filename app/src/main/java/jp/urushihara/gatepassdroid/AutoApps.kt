@@ -3,7 +3,7 @@ package jp.urushihara.gatepassdroid
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
-import org.json.JSONArray
+import java.io.File
 import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
@@ -15,9 +15,21 @@ import java.net.URL
 object AutoApps {
     const val PREFIX = "jp.urushihara."
 
-    /** repo 名 → applicationId（調べた物。アプリを閉じるまで覚える。null＝その repo には無い） */
-    private val appIdCache = HashMap<String, String?>()
-    private var reposCache: Pair<String, List<String>>? = null
+    /**
+     * パッケージID → repo 名の対応（最初から入れておく物）。
+     * データ蔵の repo の applicationId は jp.urushihara.datagura なので、両方入れておく。
+     */
+    val KNOWN: Map<String, String> = mapOf(
+        "jp.urushihara.droidtoshokan" to "DroidToshokan",
+        "jp.urushihara.dataguradroid" to "DataGuraDroid",
+        "jp.urushihara.datagura" to "DataGuraDroid",
+        "jp.urushihara.gatepassdroid" to "GatePassDroid",
+        "jp.urushihara.mercolledroid" to "MercolleDroid",
+        "jp.urushihara.handdraw" to "HandDraw",
+    )
+
+    /** パッケージID から思い当たる repo 名（対応に無ければ、パッケージID の最後の部分） */
+    fun guessRepo(pkg: String): String = KNOWN[pkg] ?: pkg.substringAfterLast('.')
 
     /** 入っている jp.urushihara.* のうち、一覧に無く、消してもいない物を足す。足した物を返す */
     fun addInstalled(c: Context): List<AppEntry> {
@@ -27,8 +39,12 @@ object AutoApps {
         val list = Store.apps(c)
         val known = list.mapNotNull { it.pkg }.toSet()
         val dismissed = Store.dismissed(c)
+        val dismissedRepos = Store.dismissedRepos(c)
+        // 一覧にある repo（パッケージID がまだ分からない物も）と同じアプリは足さない
+        val listedRepos = list.filter { !it.repoUnknown }.map { it.repo.lowercase() }.toSet()
         val add = installed
             .filter { it.packageName.startsWith(PREFIX) && it.packageName !in known && it.packageName !in dismissed }
+            .filter { guessRepo(it.packageName).lowercase().let { r -> r !in dismissedRepos && r !in listedRepos } }
             .sortedBy { it.packageName }
             .map { p ->
                 val label = p.applicationInfo?.let { try { pm.getApplicationLabel(it).toString() } catch (_: Throwable) { null } }
@@ -38,61 +54,53 @@ object AutoApps {
         return add
     }
 
-    /** ユーザーの公開 repo の名前（最大 300 件） */
-    private fun userRepos(user: String): List<String> {
-        reposCache?.let { if (it.first.equals(user, true)) return it.second }
-        val out = ArrayList<String>()
-        for (page in 1..3) {
-            val url = "https://api.github.com/users/$user/repos?per_page=100&type=owner&sort=pushed&page=$page"
-            val c = (URL(url).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15000
-                readTimeout = 20000
-                setRequestProperty("Accept", "application/vnd.github+json")
-                setRequestProperty("User-Agent", "GatePassDroid")
-            }
+    /**
+     * パッケージID の repo 名を探す（呼んだスレッドで通信する）。見つからない・一致しない時は null。
+     * - 対応（KNOWN）にあれば、その repo。
+     * - 無ければ、パッケージID の最後の部分と同じ名前の repo を探し、その repo の APK（無ければ build.gradle の applicationId）の
+     *   パッケージID が一致した時だけ結び付ける。
+     */
+    fun findRepo(c: Context, user: String, pkg: String): String? {
+        KNOWN[pkg]?.let { return it }
+        val name = pkg.substringAfterLast('.')
+        if (!Store.isValidRepo(name)) return null
+        // 同じ名前の repo（大文字小文字の違いは GitHub が正しい名前に直して返す）
+        val info = "https://api.github.com/repos/$user/$name"
+        val conn = (URL(info).openConnection() as HttpURLConnection).apply {
+            connectTimeout = 15000
+            readTimeout = 20000
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "GatePassDroid")
+        }
+        val repo = try {
+            val code = conn.responseCode
+            val body = (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+            if (code == 404) return null
+            if (code == 403 || code == 429) throw IOException("GitHub の回数制限に当たりました（HTTP $code）。しばらく待ってから「更新を確認」を押してください。\n$info\n$body")
+            if (code !in 200..299) throw IOException("repo を確認できませんでした（HTTP $code）\n$info\n$body")
+            org.json.JSONObject(body).optString("name", name)
+        } finally {
+            conn.disconnect()
+        }
+        // 見つかった APK のパッケージID を確かめる
+        val rel = GitHub.latest(user, repo)
+        val asset = Abi.choose(rel.apks) ?: rel.apks.firstOrNull()
+        if (asset != null) {
+            val f = File(c.cacheDir, "probe/${repo}.apk")
             try {
-                val code = c.responseCode
-                val body = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
-                if (code == 403 || code == 429) throw IOException("GitHub の回数制限に当たりました（HTTP $code）。しばらく待ってから「更新を確認」を押してください。\n$url\n$body")
-                if (code !in 200..299) throw IOException("GitHub の repo の一覧を読めませんでした（HTTP $code）\n$url\n$body")
-                val arr = JSONArray(body)
-                for (i in 0 until arr.length()) out += arr.getJSONObject(i).getString("name")
-                if (arr.length() < 100) break
+                Installer.download(asset.url, asset.size, f) { _, _ -> }
+                val apkPkg = Installer.archiveInfo(c, f).packageName
+                if (apkPkg == pkg) return repo
+                LogBook.add("$user/$repo の APK のパッケージID（$apkPkg）が $pkg と違うので結び付けません")
+                return null
             } finally {
-                c.disconnect()
+                f.delete()
             }
         }
-        reposCache = user to out
-        return out
-    }
-
-    private fun norm(s: String) = s.lowercase().replace("-", "").replace("_", "").replace(".", "")
-
-    /** パッケージID に名前が近い repo から順に並べる */
-    private fun ordered(pkg: String, label: String, repos: List<String>): List<String> {
-        val seg = norm(pkg.removePrefix(PREFIX))
-        val lab = norm(label)
-        fun score(r: String): Int {
-            val n = norm(r)
-            return when {
-                n == seg || n == seg + "droid" || n.removeSuffix("droid") == seg.removeSuffix("droid") -> 0
-                n == lab -> 1
-                seg.length >= 4 && (n.contains(seg) || seg.contains(n.removeSuffix("droid"))) -> 2
-                n.endsWith("droid") -> 3
-                else -> 4
-            }
-        }
-        return repos.sortedBy { score(it) }
-    }
-
-    /** パッケージID の repo 名を探す。見つからなければ null（呼んだスレッドで通信する） */
-    fun findRepo(user: String, pkg: String, label: String): String? {
-        val repos = userRepos(user)
-        for (r in ordered(pkg, label, repos)) {
-            val key = "$user/$r".lowercase()
-            val id = if (appIdCache.containsKey(key)) appIdCache[key] else GitHub.findPackage(user, r).also { appIdCache[key] = it }
-            if (id == pkg) return r
-        }
+        // APK が無い時は build.gradle の applicationId で確かめる
+        val id = GitHub.findPackage(user, repo)
+        if (id == pkg) return repo
+        LogBook.add("$user/$repo に $pkg の APK が見つからないので結び付けません")
         return null
     }
 }

@@ -11,7 +11,7 @@
 
 ## 画面
 
-- 上の帯：「ゲートパス by Urushihara v1.2.0」、その下に「更新を確認」「ダウンロード済みを探す」「設定」
+- 上の帯：「ゲートパス by Urushihara v1.2.1」、その下に「更新を確認」「ダウンロード済みを探す」「設定」
 - 「このアプリからのインストールを許可」がオフの時だけ：手順（1〜5）と「設定画面を開く」
 - アプリの一覧（最初は 4 つ）：
   - メルコレドロイド（`MercolleDroid`）
@@ -34,7 +34,7 @@
 
 1. GitHub Releases の最新に APK があれば、それを使います
 2. リリースが無い（HTTP 404）・APK が付いていない・repo の `version.json` の方が新しい時は、**repo の中に置かれた APK**（`DataGuraDroid-v1.0.0.apk` のような物。中のフォルダも探します）を探します
-3. 最新の版は、APK のファイル名（`…-v1.2.3.apk`）と `version.json` の `version` の両方から読みます。repo の中に版違いの APK が複数あれば、いちばん新しい版を使います。ファイル名と version.json の版が違う時はログに注意を出し、APK のファイル名の版を使います
+3. 最新の版は、APK のファイル名（`…-v1.2.3.apk`、v が無い `DroidToshokan-1.0.0.apk` も可）と `version.json` の `version` の両方から読みます。repo の中に版違いの APK が複数あれば、いちばん新しい版を使います。ファイル名と version.json の版が違う時はログに注意を出し、APK のファイル名の版を使います
 4. リリースにも repo の中にも APK が無い時は「APKがありません」と出して止まります
 
 データ蔵・HandDraw・ゲートパス自身・メルコレドロイド、追加したアプリ、どれも同じ見つけ方です。
@@ -63,9 +63,17 @@ Google Play プロテクトが止めた時は「詳細」→「インストー�
 ## 入っているアプリの自動追加（v1.2.0）
 
 - 画面を開いた時と「更新を確認」の時に、タブレットに入っている `jp.urushihara.` で始まるアプリのうち一覧に無い物を、自動で一覧に足します（表示名はアプリの名前）
-- 足したアプリの repo 名は、設定の GitHub ユーザー名の公開 repo から探します（名前の近い repo から順に、`app/build.gradle(.kts)` の `applicationId` がパッケージID と同じ物）。見つかれば、ほかのアプリと同じく最新の確認・インストール・更新ができます
+- 入っているアプリを全部見るため、`QUERY_ALL_PACKAGES` の許可を入れています（無いと Android が一覧を隠します）
+- パッケージID と repo 名の対応を最初から持っています（v1.2.1）：
+  - `jp.urushihara.droidtoshokan` → `DroidToshokan`
+  - `jp.urushihara.dataguradroid` / `jp.urushihara.datagura` → `DataGuraDroid`（repo の applicationId は `jp.urushihara.datagura`）
+  - `jp.urushihara.gatepassdroid` → `GatePassDroid`
+  - `jp.urushihara.mercolledroid` → `MercolleDroid`
+  - `jp.urushihara.handdraw` → `HandDraw`
+- 対応に無い物は、パッケージID の最後の部分と同じ名前の repo を探し、そこで見つかった APK のパッケージID が一致した時だけ結び付けます（APK が無ければ `app/build.gradle(.kts)` の `applicationId` で確かめます）。一致しなければ結び付けません
+- 結び付いたアプリは、ほかのアプリと同じく最新の確認・インストール・更新ができます
 - repo 名が分からない物は、入っているバージョンだけ出して「repo名が分かりません」と表示し、ログにも出します
-- 自動で足した物を設定で一覧から削除すると、次からは自動で足しません。手で追加する形（URL・ユーザー名/repo名）も今まで通り使えます
+- 一覧から削除したアプリ（自動で足した物も、最初からある物も、手で足した物も）は、自動追加で勝手に戻しません。手で追加し直せば戻ります。手で追加する形（URL・ユーザー名/repo名）も今まで通り使えます
 
 ## ダウンロード済みの APK（v1.1.0）
 
@@ -94,7 +102,7 @@ Google Play プロテクトが止めた時は「詳細」→「インストー�
 
 ## ゲートパスのインストール（最初の 1 回）
 
-リリースの `GatePassDroid-v1.2.0.apk` をタブレットで開いて「インストール」。2 回目からは、ゲートパスの一覧の「ゲートパス」の「更新」で更新できます（入れ終わると一度閉じるので開き直してください）。
+リリースの `GatePassDroid-v1.2.1.apk` をタブレットで開いて「インストール」。2 回目からは、ゲートパスの一覧の「ゲートパス」の「更新」で更新できます（入れ終わると一度閉じるので開き直してください）。
 
 ## ビルド
 

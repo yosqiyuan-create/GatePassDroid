@@ -130,7 +130,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.WHITE)
         }
 
-        // 上の帯：「ゲートパス by Urushihara v1.2.0」、その下に「更新を確認」「ダウンロード済みを探す」「設定」
+        // 上の帯：「ゲートパス by Urushihara v1.2.1」、その下に「更新を確認」「ダウンロード済みを探す」「設定」
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -461,7 +461,7 @@ class MainActivity : Activity() {
             // 3. repo 名が分からない物は、GitHub のユーザーの repo から探す
             for (e in Store.apps(appCtx).filter { it.repoUnknown && it.pkg != null }) {
                 try {
-                    val repo = AutoApps.findRepo(user, e.pkg!!, e.name)
+                    val repo = AutoApps.findRepo(appCtx, user, e.pkg!!)
                     if (repo != null) {
                         Store.setRepo(appCtx, e.key, null, repo)
                         LogBook.add("${e.name}（${e.pkg}）の repo 名が分かりました: $user/$repo")

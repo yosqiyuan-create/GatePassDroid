@@ -1,3 +1,10 @@
+## ゲートパス v1.2.1
+
+- パッケージID と repo 名の対応を最初から入れた（DroidToshokan・DataGuraDroid・GatePassDroid・MercolleDroid・HandDraw）
+- 対応に無いアプリは、パッケージID の最後の部分と同じ名前の repo の APK のパッケージID が一致した時だけ結び付ける
+- 一覧から消したアプリは自動追加で戻さない
+- APK のファイル名に v が無くても（DroidToshokan-1.0.0.apk）版を読む
+
 ## ゲートパス v1.2.0
 
 - タブレットに入っている漆原さんのアプリ（jp.urushihara. で始まる物）で一覧に無い物を、自動で一覧に追加

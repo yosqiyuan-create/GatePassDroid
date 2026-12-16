@@ -86,6 +86,8 @@ object Store {
         if (list.any {
                 it.repo.equals(e.repo, ignoreCase = true) && it.ownerOr(u).equals(e.ownerOr(u), ignoreCase = true)
             }) return false
+        if (!e.repoUnknown) undismissRepo(c, e.repo)
+        e.pkg?.let { pkg -> dismissed(c).let { d -> if (pkg in d) prefs(c).edit().putStringSet(KEY_DISMISSED, d - pkg).commit() } }
         save(c, list + e)
         return true
     }
@@ -93,14 +95,31 @@ object Store {
     fun remove(c: Context, key: String) {
         val list = apps(c)
         // 自動で足した物を消した時は、次に自動で足し直さないように覚えておく
-        list.firstOrNull { it.key == key }?.pkg?.let { pkg ->
-            val d = dismissed(c).toMutableSet().apply { add(pkg) }
-            prefs(c).edit().putStringSet(KEY_DISMISSED, d).commit()
+        list.firstOrNull { it.key == key }?.let { e ->
+            e.pkg?.let { pkg ->
+                val d = dismissed(c).toMutableSet().apply { add(pkg) }
+                prefs(c).edit().putStringSet(KEY_DISMISSED, d).commit()
+            }
+            // パッケージID がまだ分からない物は repo 名で覚える（同じ repo のアプリを自動で戻さない）
+            if (!e.repoUnknown) {
+                val r = dismissedRepos(c).toMutableSet().apply { add(e.repo.lowercase()) }
+                prefs(c).edit().putStringSet(KEY_DISMISSED_REPOS, r).commit()
+            }
         }
         save(c, list.filterNot { it.key == key })
     }
 
     private const val KEY_DISMISSED = "dismissed_pkgs"
+    private const val KEY_DISMISSED_REPOS = "dismissed_repos"
+
+    /** 一覧から消した repo 名（小文字） */
+    fun dismissedRepos(c: Context): Set<String> = prefs(c).getStringSet(KEY_DISMISSED_REPOS, emptySet()) ?: emptySet()
+
+    /** 手で足し直した時は、消した印を外す */
+    private fun undismissRepo(c: Context, repo: String) {
+        val r = dismissedRepos(c)
+        if (repo.lowercase() in r) prefs(c).edit().putStringSet(KEY_DISMISSED_REPOS, r - repo.lowercase()).commit()
+    }
 
     /** 一覧から消したアプリのパッケージID（自動では足さない） */
     fun dismissed(c: Context): Set<String> = prefs(c).getStringSet(KEY_DISMISSED, emptySet()) ?: emptySet()
@@ -128,8 +147,9 @@ object Store {
         if (list.none { it.key == key && it.pkg != pkg }) return
         // 自動で足した同じアプリ（repo 名不明）があれば、そちらは消す（二重に並ばないように）
         val dupAuto = list.any { it.repoUnknown && it.pkg == pkg && it.key != key }
+        // 手で足した物にパッケージID が分かった時は、そのアプリの「消した印」を外す（一覧にあるので自動では足されない）
         val d = dismissed(c)
-        if (pkg in d) prefs(c).edit().putStringSet(KEY_DISMISSED, d - pkg).commit()
+        if (pkg in d && list.any { it.key == key && !it.repoUnknown }) prefs(c).edit().putStringSet(KEY_DISMISSED, d - pkg).commit()
         save(c, list.filterNot { it.repoUnknown && it.pkg == pkg && it.key != key }
             .map { if (it.key == key) it.copy(pkg = pkg) else it }, bump = dupAuto)
     }
