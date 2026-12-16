@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 門（ゲート）の中を通る下向き矢印。中央の安全範囲内に描く -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M32,36h44v6h-44z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M36,42h6v32h-6z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M66,42h6v32h-6z" />
+    <path android:fillColor="#FFC93C"
+        android:pathData="M51,46h6v14h6l-9,10l-9,-10h6z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M30,74h48v4h-48z" />
+</vector>
