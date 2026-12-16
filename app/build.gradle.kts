@@ -6,8 +6,8 @@ plugins {
 }
 
 // バージョンはここだけで管理する（versionCode は毎回 1 ずつ増やす）
-val appVersionName = "1.1.0"
-val appVersionCode = 3
+val appVersionName = "1.1.1"
+val appVersionCode = 4
 
 // 署名：固定キーストア signing/gatepassdroid.keystore を毎回使う（同じキーなので上書き更新できる）。
 // パスワードは signing/keystore.properties か、環境変数 GATEPASS_KEYSTORE_PASSWORD から読む。

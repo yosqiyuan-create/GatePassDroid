@@ -130,7 +130,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.WHITE)
         }
 
-        // 上の帯：「ゲートパス by Urushihara v1.1.0」、その下に「更新を確認」「ダウンロード済みを探す」「設定」
+        // 上の帯：「ゲートパス by Urushihara v1.1.1」、その下に「更新を確認」「ダウンロード済みを探す」「設定」
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -462,7 +462,13 @@ class MainActivity : Activity() {
                             GitHub.isNewer(rel.version, r.installed!!) -> "更新あり"
                             else -> "最新"
                         }
-                        LogBook.add("${r.entry.name}: 入っている $inst / 最新 ${rel.version} → $state")
+                        val from = rel.source + (rel.jsonVersion?.let { "・version.json $it" } ?: "") +
+                            (if (rel.apks.isNotEmpty()) "・${rel.apks.joinToString(", ") { it.name }}" else "")
+                        LogBook.add("${r.entry.name}: 入っている $inst / 最新 ${rel.version}（$from）→ $state")
+                        if (rel.jsonVersion != null && rel.apks.isNotEmpty() && rel.jsonVersion != rel.version &&
+                            (GitHub.isNewer(rel.jsonVersion, rel.version) || GitHub.isNewer(rel.version, rel.jsonVersion))) {
+                            LogBook.add("注意: ${r.entry.name} の version.json（${rel.jsonVersion}）と APK の版（${rel.version}）が違います。APK の版を使います")
+                        }
                         if (rel.apks.isEmpty()) {
                             LogBook.add("エラー: APKがありません。" + noApkText(owner, r.entry, rel))
                         }
@@ -485,10 +491,12 @@ class MainActivity : Activity() {
     }
 
     private fun noApkText(user: String, e: AppEntry, rel: GitHub.Release): String =
-        "「${e.name}」の最新リリース ${rel.tag} に APK がありません。\n" +
+        "「${e.name}」は、GitHub のリリースにも repo の中にも APK がありません。止めました。\n" +
             "repo: https://github.com/$user/${e.repo}\n" +
-            "リリース: ${rel.pageUrl}\n" +
-            "添付ファイル: " + (if (rel.assetNames.isEmpty()) "（なし）" else rel.assetNames.joinToString(", ")) + "\n" +
+            "見た所: ${rel.source}（${rel.pageUrl}）\n" +
+            (if (rel.tag.isNotEmpty()) "リリース: ${rel.tag}\n" else "") +
+            "version.json: ${rel.jsonVersion ?: "（なし）"}\n" +
+            "ファイル: " + (if (rel.assetNames.isEmpty()) "（なし）" else rel.assetNames.joinToString(", ")) + "\n" +
             App.deviceLine()
 
     // ---------- インストールと更新 ----------

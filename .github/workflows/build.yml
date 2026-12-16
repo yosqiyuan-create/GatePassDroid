@@ -24,18 +24,23 @@ jobs:
       # 署名は固定キーストア signing/gatepassdroid.keystore（パスワードは signing/keystore.properties）。
       # repo に入っていない時だけ、Secrets（GATEPASS_KEYSTORE_B64 / GATEPASS_KEYSTORE_PASSWORD）から書き出す
       - name: Check signing key
+        id: key
         env:
           KEYSTORE_B64: ${{ secrets.GATEPASS_KEYSTORE_B64 }}
         run: |
           if [ ! -f signing/gatepassdroid.keystore ] && [ -n "$KEYSTORE_B64" ]; then
             echo "$KEYSTORE_B64" | base64 -d > signing/gatepassdroid.keystore
           fi
-          if [ ! -f signing/gatepassdroid.keystore ]; then
-            echo "::error::署名キー signing/gatepassdroid.keystore がありません。別のキーでは作らずに止めます。"
-            exit 1
+          if [ -f signing/gatepassdroid.keystore ]; then
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            # 署名キーが無い時は、別のキーでは作らずにビルドを飛ばす（APK は ZIP に入れて渡しているので、失敗にはしない）
+            echo "::notice::署名キー signing/gatepassdroid.keystore が無いので、ここでのビルドは飛ばします。"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Build release APK
+        if: steps.key.outputs.ok == 'true'
         env:
           GATEPASS_KEYSTORE_PASSWORD: ${{ secrets.GATEPASS_KEYSTORE_PASSWORD }}
         run: |
@@ -43,6 +48,7 @@ jobs:
           ./gradlew --no-daemon assembleRelease
 
       - name: Name the APK
+        if: steps.key.outputs.ok == 'true'
         id: apk
         run: |
           VERSION=$(grep -oP 'val appVersionName = "\K[^"]+' app/build.gradle.kts)
@@ -55,6 +61,7 @@ jobs:
 
       # 毎回同じキーで署名されているかを指紋（公開してよい証明書の指紋）で確かめる。違うと上書き更新できないため
       - name: Verify signature
+        if: steps.key.outputs.ok == 'true'
         run: |
           EXPECTED="46:AB:B6:12:76:04:76:96:DD:D3:CF:32:FF:B8:AD:82:DF:D6:21:76:D3:79:3A:6B:2A:B4:6B:C7:03:3A:67:CC"
           APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)
@@ -68,12 +75,14 @@ jobs:
           fi
 
       - uses: actions/upload-artifact@v4
+        if: steps.key.outputs.ok == 'true'
         with:
           name: GatePassDroid-apk
           path: ${{ steps.apk.outputs.file }}
 
       # その版のリリースが無ければ作り、あれば APK を差し替える
       - name: Publish GitHub release
+        if: steps.key.outputs.ok == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
