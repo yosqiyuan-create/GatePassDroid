@@ -218,6 +218,9 @@ class InstallResultReceiver : BroadcastReceiver() {
                 }
             }
             PackageInstaller.STATUS_SUCCESS -> {
+                // インストールした後に、パッケージIDを自動で覚える（一覧のアプリの時）
+                val pkg = intent.getStringExtra(PackageInstaller.EXTRA_PACKAGE_NAME)
+                if (pkg != null && repo.isNotEmpty() && !repo.startsWith(MainActivity.FILE_KEY)) Store.setPackage(c, repo, pkg)
                 LogBook.add("「$name」のインストールが終わりました")
                 LogBook.add("終了")
                 MainActivity.current?.installFinished(repo)

@@ -1,5 +1,6 @@
 package jp.urushihara.gatepassdroid
 
+import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.ClipData
@@ -9,7 +10,9 @@ import android.content.Intent
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -24,6 +27,9 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * メイン画面：アプリの一覧とボタン、ログだけ（説明文は置かない。説明は設定と README）。
@@ -33,6 +39,10 @@ class MainActivity : Activity() {
 
     companion object {
         @Volatile var current: MainActivity? = null
+        /** ダウンロード済み・選んだ APK をインストールする時の目印 */
+        const val FILE_KEY = "file:"
+        private const val REQ_STORAGE = 11
+        private const val REQ_PICK = 12
     }
 
     /** 1つのアプリの行 */
@@ -61,6 +71,16 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var checkButton: Button
     private var builtChangeCount = -1
+    private lateinit var dlBox: LinearLayout
+    private lateinit var scrollView: ScrollView
+    private var dlVisible = false
+    private var dlPermAsked = false
+    private var dlBusy = false
+    private var dlScanning = false
+    private var dlItems: List<FoundApk> = emptyList()
+    /** null＝まだ探していない、それ以外は画面に出す一言 */
+    private var dlStatus: String? = null
+    private var dlDenied = false
     private var checkingAll = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -81,6 +101,11 @@ class MainActivity : Activity() {
         LogBook.listener = { logView.text = it }
         logView.text = LogBook.text()
         updatePermitBox()
+        if (dlVisible && dlPermAsked) {
+            // 「すべてのファイルへのアクセス」の設定画面から戻ってきた
+            dlPermAsked = false
+            if (Downloads.hasPermission(this)) scanDownloads() else downloadsDenied()
+        }
         if (Store.changeCount != builtChangeCount) {
             // 設定で一覧やユーザー名が変わった
             rebuildRows()
@@ -105,7 +130,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.WHITE)
         }
 
-        // 上の帯：「ゲートパス by Urushihara v1.0.0」「更新を確認」「設定」
+        // 上の帯：「ゲートパス by Urushihara v1.1.0」、その下に「更新を確認」「ダウンロード済みを探す」「設定」
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -131,12 +156,23 @@ class MainActivity : Activity() {
             text = "設定"
             setOnClickListener { startActivity(Intent(this@MainActivity, SettingsActivity::class.java)) }
         }
+        val findButton = Button(this).apply {
+            text = "ダウンロード済みを探す"
+            setOnClickListener { openDownloads() }
+        }
         bar.addView(title)
         bar.addView(by)
         bar.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
-        bar.addView(checkButton)
-        bar.addView(settings)
         root.addView(bar)
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.END
+            setPadding(dp(8), 0, dp(8), dp(4))
+        }
+        buttons.addView(checkButton)
+        buttons.addView(findButton)
+        buttons.addView(settings)
+        root.addView(buttons)
         root.addView(View(this).apply { setBackgroundColor(Color.parseColor("#CFD8DC")) },
             LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)))
 
@@ -150,7 +186,12 @@ class MainActivity : Activity() {
             visibility = View.GONE
         }
         listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        dlBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
         content.addView(permitBox)
+        content.addView(dlBox)
         content.addView(listBox)
 
         // ログ（全文）と「全コピー」
@@ -188,6 +229,7 @@ class MainActivity : Activity() {
         content.addView(logView)
 
         scroll.addView(content)
+        scrollView = scroll
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
         App.fitSystemBars(root)
         return root
@@ -249,11 +291,11 @@ class MainActivity : Activity() {
     }
 
     private fun rebuildRows() {
-        val old = rows.associateBy { it.entry.repo }
+        val old = rows.associateBy { it.entry.key }
         rows.clear()
         listBox.removeAllViews()
         for (e in Store.apps(this)) {
-            val r = old[e.repo]?.also { it.entry = e } ?: makeRow(e)
+            val r = old[e.key]?.also { it.entry = e } ?: makeRow(e)
             (r.box.parent as? ViewGroup)?.removeView(r.box)
             rows += r
             listBox.addView(r.box, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -318,10 +360,10 @@ class MainActivity : Activity() {
     }
 
     private fun render(r: Row) {
-        r.nameView.text = if (r.entry.name != r.entry.repo) "${r.entry.name}（${r.entry.repo}）" else r.entry.name
+        val where = if (r.entry.owner != null) "${r.entry.owner}/${r.entry.repo}" else r.entry.repo
+        r.nameView.text = if (r.entry.name != where) "${r.entry.name}（$where）" else r.entry.name
         val inst = when {
             r.installed != null -> r.installed!!
-            r.entry.pkg == null -> "不明"
             else -> "なし"
         }
         val latest = when {
@@ -337,8 +379,8 @@ class MainActivity : Activity() {
         when {
             r.busy -> badgeStyle(r.badge, "作業中", "#1565C0")
             r.checking && lt == null -> badgeStyle(r.badge, "確認中", "#90A4AE")
-            r.installed == null && r.entry.pkg != null -> badgeStyle(r.badge, "未インストール", "#616161")
-            r.installed == null -> badgeStyle(r.badge, "未インストール？", "#616161")
+            lt != null && lt.apks.isEmpty() -> badgeStyle(r.badge, "APKがありません", "#C62828")
+            r.installed == null -> badgeStyle(r.badge, "未インストール", "#616161")
             r.checkError && lt == null -> badgeStyle(r.badge, "確認できません", "#C62828")
             hasUpdate -> badgeStyle(r.badge, "★ 更新あり", "#E65100")
             lt != null -> badgeStyle(r.badge, "最新", "#E8F5E9", "#2E7D32")
@@ -355,13 +397,15 @@ class MainActivity : Activity() {
         }
 
         val upToDate = lt != null && r.installed != null && !hasUpdate
+        val noApk = lt != null && lt.apks.isEmpty()
         r.button.text = when {
             r.busy -> "作業中…"
+            noApk -> "APKがありません"
             r.installed == null -> "インストール"
             upToDate -> "最新です"
             else -> "更新"
         }
-        r.button.isEnabled = !r.busy && !upToDate
+        r.button.isEnabled = !r.busy && !upToDate && !noApk
 
         if (r.progressText != null) {
             r.bar.visibility = View.VISIBLE
@@ -398,14 +442,15 @@ class MainActivity : Activity() {
         Thread {
             for (r in targets) {
                 try {
+                    val owner = r.entry.ownerOr(user)
                     if (r.entry.pkg == null) {
-                        val pkg = GitHub.findPackage(user, r.entry.repo)
+                        val pkg = GitHub.findPackage(owner, r.entry.repo)
                         if (pkg != null) {
-                            Store.setPackage(this, r.entry.repo, pkg)
+                            Store.setPackage(this, r.entry.key, pkg)
                             r.entry = r.entry.copy(pkg = pkg)
                         }
                     }
-                    val rel = GitHub.latest(user, r.entry.repo)
+                    val rel = GitHub.latest(owner, r.entry.repo)
                     main.post {
                         r.latest = rel
                         r.checking = false
@@ -418,8 +463,8 @@ class MainActivity : Activity() {
                             else -> "最新"
                         }
                         LogBook.add("${r.entry.name}: 入っている $inst / 最新 ${rel.version} → $state")
-                        if (rel.apkUrl == null) {
-                            LogBook.add("エラー: " + noApkText(user, r.entry, rel))
+                        if (rel.apks.isEmpty()) {
+                            LogBook.add("エラー: APKがありません。" + noApkText(owner, r.entry, rel))
                         }
                     }
                 } catch (e: Throwable) {
@@ -428,7 +473,7 @@ class MainActivity : Activity() {
                         r.checkError = true
                         render(r)
                     }
-                    LogBook.error("${r.entry.name}（${r.entry.repo}）の最新を確認できませんでした", e)
+                    LogBook.error("${r.entry.name}（${r.entry.ownerOr(user)}/${r.entry.repo}）の最新を確認できませんでした", e)
                 }
             }
             main.post {
@@ -462,62 +507,118 @@ class MainActivity : Activity() {
         r.progress = -1
         r.progressText = "準備中…"
         render(r)
-        val user = Store.user(this)
-        val appCtx = applicationContext
+        val user = r.entry.ownerOr(Store.user(this))
         Thread {
             try {
                 val rel = GitHub.latest(user, r.entry.repo)
                 main.post { r.latest = rel; render(r) }
-                val url = rel.apkUrl
-                if (url == null) {
+                if (rel.apks.isEmpty()) {
                     finishRow(r)
-                    LogBook.add("エラー: " + noApkText(user, r.entry, rel))
+                    LogBook.add("エラー: APKがありません。" + noApkText(user, r.entry, rel))
                     LogBook.add("終了")
                     return@Thread
                 }
-                LogBook.add("ダウンロード開始: ${rel.apkName}（${mb(rel.size)}）\n$url")
-                val dir = File(cacheDir, "apk").apply { mkdirs() }
-                dir.listFiles()?.forEach { it.delete() }  // 前の APK は消す（端末の空きを使い切らないように）
-                val apk = File(dir, "${r.entry.repo}.apk")
-                Installer.download(url, rel.size, apk) { p, done ->
-                    r.progress = p
-                    r.progressText = if (p >= 0) "ダウンロード中 $p%（${mb(done)} / ${mb(rel.size)}）" else "ダウンロード中（${mb(done)}）"
-                    render(r)
+                val chosen = Abi.choose(rel.apks)
+                if (chosen != null) {
+                    if (rel.apks.size > 1) LogBook.add("APK が ${rel.apks.size}個あります。この端末の CPU（${Abi.supported.joinToString(", ")}）に合う ${chosen.name} を選びました")
+                    downloadAndInstall(r, rel, chosen)
+                } else {
+                    LogBook.add("APK が ${rel.apks.size}個あり、この端末の CPU（${Abi.supported.joinToString(", ")}）に合う物を名前から決められません。一覧から選んでください")
+                    main.post { chooseAsset(r, rel) }
                 }
-                LogBook.add("ダウンロード完了: ${apk.name}（${mb(apk.length())}）")
-                main.post { r.progress = -1; r.progressText = "確かめています…"; render(r) }
-
-                val info = Installer.archiveInfo(appCtx, apk)
-                LogBook.add("APK の中身: ${info.packageName} ${info.versionName}（versionCode ${Installer.versionCodeOf(info)}）")
-                if (r.entry.pkg != null && r.entry.pkg != info.packageName) {
-                    LogBook.add("注意: 一覧のパッケージ名（${r.entry.pkg}）と APK のパッケージ名（${info.packageName}）が違います。APK の方を使います")
-                }
-                if (r.entry.pkg != info.packageName) {
-                    Store.setPackage(appCtx, r.entry.repo, info.packageName)
-                    r.entry = r.entry.copy(pkg = info.packageName)
-                }
-                LogBook.add(Installer.check(appCtx, name, info))
-
-                main.post { r.progressText = "インストールの確認画面を待っています…"; render(r) }
-                if (info.packageName == packageName) LogBook.add("ゲートパス自身を更新します。入れ終わるとゲートパスは一度閉じます。開き直してください")
-                Installer.install(appCtx, apk, info.packageName, r.entry.repo, name)
-                // この後は InstallResultReceiver が結果をログに出し、installFinished を呼ぶ
-            } catch (e: SignatureMismatchException) {
-                finishRow(r)
-                LogBook.add("警告: " + e.message)
-                LogBook.add("終了")
-                main.post { warn("署名が違うため止めました", e.message ?: "") }
-            } catch (e: DowngradeException) {
-                finishRow(r)
-                LogBook.add("警告: " + e.message)
-                LogBook.add("終了")
-                main.post { warn("古い版のため止めました", e.message ?: "") }
             } catch (e: Throwable) {
                 finishRow(r)
                 LogBook.error("「$name」を入れられませんでした", e)
                 LogBook.add("終了")
             }
         }.start()
+    }
+
+    /** APK を名前から決められない時：ファイル名の一覧を出して選んでもらう */
+    private fun chooseAsset(r: Row, rel: GitHub.Release) {
+        if (isFinishing) { finishRow(r); return }
+        r.progressText = "入れる APK を選んでください"
+        render(r)
+        val labels = rel.apks.map { "${it.name}\n（${Abi.describe(it.name)}・${mb(it.size)}）" }.toTypedArray()
+        var picked = false
+        AlertDialog.Builder(this)
+            .setTitle("「${r.entry.name}」のどの APK を入れますか")
+            .setItems(labels) { _, which ->
+                picked = true
+                val a = rel.apks[which]
+                LogBook.add("選んだ APK: ${a.name}")
+                Thread {
+                    try {
+                        downloadAndInstall(r, rel, a)
+                    } catch (e: Throwable) {
+                        finishRow(r)
+                        LogBook.error("「${r.entry.name}」を入れられませんでした", e)
+                        LogBook.add("終了")
+                    }
+                }.start()
+            }
+            .setNegativeButton("やめる", null)
+            .setOnDismissListener {
+                if (!picked) {
+                    finishRow(r)
+                    LogBook.add("APK を選ばずに止めました")
+                    LogBook.add("終了")
+                }
+            }
+            .show()
+    }
+
+    /** 選んだ APK をダウンロードして、確かめてからインストール画面を出す（呼んだスレッドで通信する） */
+    private fun downloadAndInstall(r: Row, rel: GitHub.Release, asset: GitHub.Asset) {
+        val name = r.entry.name
+        val appCtx = applicationContext
+        try {
+            LogBook.add("ダウンロード開始: ${asset.name}（${mb(asset.size)}）\n${asset.url}")
+            val dir = File(cacheDir, "apk").apply { mkdirs() }
+            dir.listFiles()?.forEach { it.delete() }  // 前の APK は消す（端末の空きを使い切らないように）
+            val apk = File(dir, "${r.entry.repo}.apk")
+            Installer.download(asset.url, asset.size, apk) { p, done ->
+                r.progress = p
+                r.progressText = if (p >= 0) "ダウンロード中 $p%（${mb(done)} / ${mb(asset.size)}）" else "ダウンロード中（${mb(done)}）"
+                render(r)
+            }
+            LogBook.add("ダウンロード完了: ${asset.name}（${mb(apk.length())}）")
+            main.post { r.progress = -1; r.progressText = "確かめています…"; render(r) }
+
+            Abi.checkRuns(apk, name)
+            val info = Installer.archiveInfo(appCtx, apk)
+            LogBook.add("APK の中身: ${info.packageName} ${info.versionName}（versionCode ${Installer.versionCodeOf(info)}）")
+            if (r.entry.pkg != null && r.entry.pkg != info.packageName) {
+                LogBook.add("注意: 一覧のパッケージ名（${r.entry.pkg}）と APK のパッケージ名（${info.packageName}）が違います。APK の方を使います")
+            }
+            if (r.entry.pkg != info.packageName) {
+                Store.setPackage(appCtx, r.entry.key, info.packageName)
+                r.entry = r.entry.copy(pkg = info.packageName)
+            }
+            LogBook.add(Installer.check(appCtx, name, info))
+
+            main.post { r.progressText = "インストールの確認画面を待っています…"; render(r) }
+            if (info.packageName == packageName) LogBook.add("ゲートパス自身を更新します。入れ終わるとゲートパスは一度閉じます。開き直してください")
+            Installer.install(appCtx, apk, info.packageName, r.entry.key, name)
+            // この後は InstallResultReceiver が結果をログに出し、installFinished を呼ぶ
+        } catch (e: SignatureMismatchException) {
+            stopWithWarning(r, "署名が違うため止めました", e)
+        } catch (e: DowngradeException) {
+            stopWithWarning(r, "古い版のため止めました", e)
+        } catch (e: IncompatibleAbiException) {
+            stopWithWarning(r, "この端末の CPU では動きません", e)
+        } catch (e: Throwable) {
+            finishRow(r)
+            LogBook.error("「$name」を入れられませんでした", e)
+            LogBook.add("終了")
+        }
+    }
+
+    private fun stopWithWarning(r: Row?, title: String, e: Throwable) {
+        if (r != null) finishRow(r) else fileInstallFinished()
+        LogBook.add("警告: " + e.message)
+        LogBook.add("終了")
+        main.post { warn(title, e.message ?: "") }
     }
 
     private fun finishRow(r: Row) {
@@ -530,8 +631,440 @@ class MainActivity : Activity() {
     }
 
     /** インストーラーの結果が来た時（InstallResultReceiver から） */
-    fun installFinished(repo: String) {
-        rows.firstOrNull { it.entry.repo == repo }?.let { finishRow(it) }
+    fun installFinished(key: String) {
+        rows.firstOrNull { it.entry.key == key }?.let { finishRow(it) }
+        if (key.startsWith(FILE_KEY)) fileInstallFinished()
+    }
+
+    // ---------- ダウンロード済みの APK ----------
+
+    private fun openDownloads() {
+        dlVisible = true
+        dlDenied = false
+        if (Downloads.hasPermission(this)) {
+            scanDownloads()
+        } else {
+            LogBook.add("ダウンロードフォルダを見る許可を求めます")
+            dlStatus = "ダウンロードフォルダを見る許可を求めています…"
+            renderDownloads()
+            requestDownloadsPermission()
+        }
+        scrollView.post { scrollView.smoothScrollTo(0, dlBox.top) }
+    }
+
+    private fun requestDownloadsPermission() {
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                dlPermAsked = true
+                try {
+                    startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
+                } catch (_: Throwable) {
+                    startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                }
+            } else {
+                requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), REQ_STORAGE)
+            }
+        } catch (e: Throwable) {
+            dlPermAsked = false
+            LogBook.error("許可を求める画面を開けませんでした", e)
+            LogBook.add("終了")
+            downloadsDenied()
+        }
+    }
+
+    @Deprecated("Activity の古い呼び方。このアプリは外部ライブラリを使わないのでこちらを使う")
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_STORAGE) return
+        if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) scanDownloads()
+        else downloadsDenied()
+    }
+
+    private fun downloadsDenied() {
+        dlDenied = true
+        dlStatus = null
+        LogBook.add("ダウンロードフォルダを見る許可がありません（断られたか、まだオンになっていません）")
+        LogBook.add("終了")
+        renderDownloads()
+    }
+
+    private fun scanDownloads() {
+        if (dlScanning) return
+        dlVisible = true
+        dlDenied = false
+        dlScanning = true
+        dlStatus = "探しています…（${Downloads.dir().path}）"
+        renderDownloads()
+        LogBook.add("ダウンロード済みの APK を探します: ${Downloads.dir().path}")
+        val appCtx = applicationContext
+        Thread {
+            try {
+                val list = Downloads.scan(appCtx)
+                main.post {
+                    dlScanning = false
+                    // 自分で選んだファイルは一覧の先頭に残す
+                    dlItems = dlItems.filter { it.picked } + list
+                    dlStatus = if (list.isEmpty()) "見つかりませんでした" else "${list.size}件（新しい順）"
+                    renderDownloads()
+                }
+                LogBook.add(if (list.isEmpty()) "APK は見つかりませんでした" else "APK が ${list.size}件 見つかりました")
+            } catch (e: Throwable) {
+                main.post {
+                    dlScanning = false
+                    dlStatus = "探せませんでした（ログに全文があります）"
+                    renderDownloads()
+                }
+                LogBook.error("ダウンロード済みの APK を探せませんでした", e)
+            }
+            LogBook.add("終了")
+        }.start()
+    }
+
+    private fun pickFile() {
+        try {
+            val i = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = "*/*"
+                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf(
+                    "application/vnd.android.package-archive", "application/octet-stream",
+                    "application/zip", "application/x-zip-compressed",
+                ))
+            }
+            @Suppress("DEPRECATION") startActivityForResult(i, REQ_PICK)
+        } catch (e: Throwable) {
+            LogBook.error("ファイルを選ぶ画面を開けませんでした", e)
+            LogBook.add("終了")
+        }
+    }
+
+    @Deprecated("Activity の古い呼び方。このアプリは外部ライブラリを使わないのでこちらを使う")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        @Suppress("DEPRECATION") super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_PICK) return
+        val uri = data?.data ?: return
+        dlVisible = true
+        LogBook.add("選んだファイルを読みます: $uri")
+        val appCtx = applicationContext
+        Thread {
+            try {
+                val (file, name) = Downloads.copyPicked(appCtx, uri)
+                val apk = if (name.endsWith(".zip", ignoreCase = true)) {
+                    Downloads.fromZip(appCtx, file, File(appCtx.cacheDir, "picked/zip"), name, picked = true)
+                        ?: throw java.io.IOException("選んだ ZIP（$name）の中に APK がありません")
+                } else {
+                    Downloads.describe(appCtx, file, name, picked = true)
+                }
+                main.post {
+                    dlItems = listOf(apk) + dlItems.filterNot { it.picked }
+                    renderDownloads()
+                    installFile(apk)
+                }
+            } catch (e: Throwable) {
+                LogBook.error("選んだファイルを読めませんでした", e)
+                LogBook.add("終了")
+            }
+        }.start()
+    }
+
+    /** ダウンロード済み・選んだ APK を入れる（確かめ方はリリースから入れる時と同じ） */
+    private fun installFile(f: FoundApk) {
+        if (dlBusy) return
+        if (f.isGroup) {
+            chooseInZip(f)
+            return
+        }
+        val name = f.label ?: f.shownName
+        LogBook.add("「$name」を入れます（${f.shownName}）")
+        if (f.error != null) {
+            LogBook.add("エラー: ${f.shownName}: ${f.error}\n${f.file.path}\n${App.deviceLine()}")
+            LogBook.add("終了")
+            return
+        }
+        if (!packageManager.canRequestPackageInstalls()) {
+            updatePermitBox()
+            scrollView.post { scrollView.smoothScrollTo(0, 0) }
+            LogBook.add("エラー: このアプリからのインストールが許可されていません。画面の上の案内の手順で許可してから、もう一度押してください。")
+            LogBook.add("終了")
+            return
+        }
+        dlBusy = true
+        dlStatus = "「$name」を入れています…"
+        renderDownloads()
+        val appCtx = applicationContext
+        Thread {
+            try {
+                if (f.zipPath != null) {
+                    Downloads.ensureExtracted(f)
+                    LogBook.add("ZIP から取り出しました: ${f.zipName} / ${f.entryName}")
+                }
+                Abi.checkRuns(f.file, name)
+                val info = Installer.archiveInfo(appCtx, f.file)
+                LogBook.add("APK の中身: ${info.packageName} ${info.versionName}（versionCode ${Installer.versionCodeOf(info)}）")
+                LogBook.add(Installer.check(appCtx, name, info))
+                if (info.packageName == packageName) LogBook.add("ゲートパス自身を入れ替えます。入れ終わるとゲートパスは一度閉じます。開き直してください")
+                Installer.install(appCtx, f.file, info.packageName, FILE_KEY + f.file.path, name)
+                // この後は InstallResultReceiver が結果をログに出し、installFinished を呼ぶ
+            } catch (e: SignatureMismatchException) {
+                stopWithWarning(null, "署名が違うため止めました", e)
+            } catch (e: DowngradeException) {
+                stopWithWarning(null, "古い版のため止めました", e)
+            } catch (e: IncompatibleAbiException) {
+                stopWithWarning(null, "この端末の CPU では動きません", e)
+            } catch (e: Throwable) {
+                fileInstallFinished()
+                LogBook.error("「$name」を入れられませんでした", e)
+                LogBook.add("終了")
+            }
+        }.start()
+    }
+
+    private fun fileInstallFinished() {
+        main.post {
+            dlBusy = false
+            dlItems = dlItems.map { withInstalled(it) }
+            if (dlStatus?.startsWith("「") == true) dlStatus = if (dlItems.none { !it.picked }) "見つかりませんでした" else "${dlItems.count { !it.picked }}件（新しい順）"
+            renderDownloads()
+            refreshInstalled()
+        }
+    }
+
+    private fun withInstalled(f: FoundApk): FoundApk {
+        val p = Installer.installedInfo(this, f.pkg)
+        return f.copy(
+            installed = p?.let { it.versionName ?: "?" },
+            installedCode = p?.let { Installer.versionCodeOf(it) },
+            children = f.children.map { withInstalled(it) },
+        )
+    }
+
+    /** 入っている版との比べ（versionCode で比べる。分からなければ版の名前で） */
+    private fun compareText(f: FoundApk): String {
+        val inst = f.installed ?: return "入っているバージョン: なし（未インストール）"
+        val ic = f.installedCode
+        val cmp = when {
+            ic != null && f.versionCode > 0 -> f.versionCode.compareTo(ic)
+            f.versionName != null && GitHub.isNewer(f.versionName, inst) -> 1
+            f.versionName != null && GitHub.isNewer(inst, f.versionName) -> -1
+            else -> 0
+        }
+        val mark = when {
+            cmp > 0 -> "この APK の方が新しい"
+            cmp < 0 -> "入っている方が新しい"
+            else -> "同じ版"
+        }
+        return "入っているバージョン: $inst　→ $mark"
+    }
+
+    /** APK が複数入った ZIP：どれを入れるか一覧で選ぶ */
+    private fun chooseInZip(g: FoundApk) {
+        val labels = g.children.map {
+            val head = "${it.label ?: it.shownName}　${it.versionName ?: "?"}"
+            val inst = if (it.error != null) it.error else compareText(it)
+            "$head\n${it.entryName ?: it.shownName}\n$inst"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("${g.shownName} のどの APK を入れますか")
+            .setItems(labels) { _, which -> installFile(g.children[which]) }
+            .setNegativeButton("やめる", null)
+            .show()
+    }
+
+    private fun renderDownloads() {
+        dlBox.removeAllViews()
+        if (!dlVisible) {
+            dlBox.visibility = View.GONE
+            return
+        }
+        dlBox.visibility = View.VISIBLE
+        dlBox.setPadding(dp(12), dp(10), dp(12), dp(10))
+        dlBox.background = GradientDrawable().apply {
+            setColor(Color.parseColor("#E3F2FD"))
+            setStroke(dp(1), Color.parseColor("#1565C0"))
+            cornerRadius = dp(8).toFloat()
+        }
+        (dlBox.layoutParams as? LinearLayout.LayoutParams)?.apply { topMargin = dp(8); bottomMargin = dp(4) }
+
+        val head = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        head.addView(TextView(this).apply {
+            text = "ダウンロード済みの APK"
+            textSize = 16f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#0D47A1"))
+        }, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        head.addView(Button(this).apply {
+            text = "閉じる"
+            setOnClickListener { dlVisible = false; renderDownloads() }
+        })
+        dlBox.addView(head)
+
+        val tools = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        tools.addView(Button(this).apply {
+            text = "再度探す"
+            isEnabled = !dlScanning && !dlBusy
+            setOnClickListener { openDownloads() }
+        })
+        tools.addView(Button(this).apply {
+            text = "ファイルを選ぶ"
+            isEnabled = !dlBusy
+            setOnClickListener { pickFile() }
+        })
+        dlBox.addView(tools)
+
+        dlStatus?.let { st ->
+            dlBox.addView(TextView(this).apply {
+                text = st
+                textSize = if (st == "見つかりませんでした") 17f else 14f
+                if (st == "見つかりませんでした") setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.parseColor("#212121"))
+                setPadding(0, dp(4), 0, dp(4))
+            })
+        }
+
+        if (dlDenied) {
+            val newApi = Build.VERSION.SDK_INT >= 30
+            dlBox.addView(TextView(this).apply {
+                text = "許可されていないため、ダウンロードフォルダを探せません"
+                textSize = 16f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.parseColor("#BF360C"))
+                setPadding(0, dp(4), 0, dp(4))
+            })
+            val reason = if (newApi)
+                "理由：APK は写真や動画ではないので、Android 11 以降はダウンロードフォルダの APK を探すのに「すべてのファイルへのアクセス」の許可が要ります。ゲートパスは APK を探して一覧に出すだけで、ファイルを外へ送ったり消したりはしません。"
+            else
+                "理由：ダウンロードフォルダの APK を探すのに「ストレージ」（「ファイルとメディア」）の許可が要ります。ゲートパスは APK を探して一覧に出すだけで、ファイルを外へ送ったり消したりはしません。"
+            val steps = if (newApi) listOf(
+                "もう一度許可する手順：",
+                "1. 下の「もう一度許可する」を押す",
+                "2. 開いた画面で「ゲートパス」が出ていることを確かめる",
+                "3. 「すべてのファイルへのアクセスを許可」（機種によっては「全ファイルの管理を許可」「すべてのファイルの管理を許可」）のスイッチを押してオンにする",
+                "4. 端末の「戻る」を押してゲートパスに戻る（自動で探し直します）",
+                "許可しない時は「ファイルを選ぶ」で APK を1つずつ選んで入れられます。",
+            ) else listOf(
+                "もう一度許可する手順：",
+                "1. 下の「もう一度許可する」を押す",
+                "2. 出てきた確認で「許可」を押す（自動で探し直します）",
+                "3. 確認が出ない時（前に「今後表示しない」を選んだ時）は「アプリの設定を開く」を押す",
+                "4. 開いた画面で「権限」（「許可」）→「ストレージ」（「ファイルとメディア」）→「許可」を選ぶ",
+                "5. 端末の「戻る」でゲートパスに戻り、「再度探す」を押す",
+                "許可しない時は「ファイルを選ぶ」で APK を1つずつ選んで入れられます。",
+            )
+            dlBox.addView(TextView(this).apply {
+                text = reason
+                textSize = 14f
+                setTextColor(Color.parseColor("#212121"))
+            })
+            steps.forEach { st ->
+                dlBox.addView(TextView(this).apply {
+                    text = st
+                    textSize = 14f
+                    setTextColor(Color.parseColor("#212121"))
+                    setPadding(0, dp(3), 0, 0)
+                })
+            }
+            val again = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+            again.addView(Button(this).apply {
+                text = "もう一度許可する"
+                setOnClickListener { requestDownloadsPermission() }
+            })
+            if (!newApi) {
+                again.addView(Button(this).apply {
+                    text = "アプリの設定を開く"
+                    setOnClickListener {
+                        try {
+                            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                        } catch (e: Throwable) {
+                            LogBook.error("アプリの設定を開けませんでした", e)
+                        }
+                    }
+                })
+            }
+            dlBox.addView(again)
+        }
+
+        val fmt = SimpleDateFormat("yyyy/MM/dd HH:mm", Locale.JAPAN)
+        for (f in dlItems) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                background = GradientDrawable().apply {
+                    setColor(Color.WHITE)
+                    setStroke(dp(1), Color.parseColor("#90CAF9"))
+                    cornerRadius = dp(6).toFloat()
+                }
+                isClickable = true
+                isEnabled = !dlBusy
+                setOnClickListener { installFile(f) }
+            }
+            card.addView(TextView(this).apply {
+                text = (if (f.picked) "選んだファイル：" else "") + (if (f.zipName != null) "ZIP：${f.zipName}" else f.shownName)
+                textSize = 16f
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.parseColor("#212121"))
+            })
+            when {
+                f.isGroup -> {
+                    card.addView(TextView(this).apply {
+                        text = "中に APK が ${f.children.size}個あります（押すと選べます）"
+                        textSize = 14f
+                        setTextColor(Color.parseColor("#0D47A1"))
+                    })
+                    f.children.forEach { ch ->
+                        card.addView(TextView(this).apply {
+                            text = "・${ch.label ?: "?"} ${ch.versionName ?: "?"}（${ch.entryName ?: ch.shownName}）" +
+                                (if (ch.error != null) "　${ch.error}" else "\n　" + compareText(ch))
+                            textSize = 13f
+                            setTextColor(Color.parseColor("#37474F"))
+                        })
+                    }
+                }
+                f.error == null -> {
+                    if (f.zipName != null) {
+                        card.addView(TextView(this).apply {
+                            text = "ZIP の中の APK: ${f.entryName ?: f.shownName}"
+                            textSize = 13f
+                            setTextColor(Color.parseColor("#546E7A"))
+                        })
+                    }
+                    card.addView(TextView(this).apply {
+                        text = "アプリ名: ${f.label ?: "?"}　バージョン: ${f.versionName ?: "?"}（versionCode ${f.versionCode}）"
+                        textSize = 14f
+                        setTextColor(Color.parseColor("#37474F"))
+                    })
+                    val inst = f.installed
+                    card.addView(TextView(this).apply {
+                        text = compareText(f)
+                        textSize = 14f
+                        setTextColor(Color.parseColor(if (inst != null) "#1565C0" else "#616161"))
+                    })
+                }
+                else -> {
+                    card.addView(TextView(this).apply {
+                        text = f.error
+                        textSize = 14f
+                        setTextColor(Color.parseColor("#C62828"))
+                    })
+                }
+            }
+            card.addView(TextView(this).apply {
+                text = "ダウンロード: ${if (f.modified > 0) fmt.format(Date(f.modified)) else "不明"}　大きさ: ${mb(f.size)}"
+                textSize = 13f
+                setTextColor(Color.parseColor("#546E7A"))
+            })
+            if (!f.picked) {
+                card.addView(TextView(this).apply {
+                    text = (if (f.zipPath != null) File(f.zipPath).parentFile?.path else f.file.parentFile?.path) ?: ""
+                    textSize = 11f
+                    setTextColor(Color.parseColor("#90A4AE"))
+                })
+            }
+            dlBox.addView(card, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            })
+        }
     }
 
     private fun warn(title: String, msg: String) {

@@ -10,12 +10,14 @@ import java.net.URL
  * 通信先は api.github.com・github.com（APK の置き場）・raw.githubusercontent.com（パッケージ名を調べる時だけ）。
  */
 object GitHub {
+    /** リリースに付いている APK 1つ */
+    data class Asset(val name: String, val url: String, val size: Long)
+
     data class Release(
         val tag: String,
         val version: String,
-        val apkUrl: String?,
-        val apkName: String?,
-        val size: Long,
+        /** 付いている APK（無ければ空） */
+        val apks: List<Asset>,
         val assetNames: List<String>,
         val pageUrl: String,
     )
@@ -47,20 +49,16 @@ object GitHub {
         val tag = j.getString("tag_name")
         val assets = j.getJSONArray("assets")
         val names = ArrayList<String>()
-        var apkUrl: String? = null
-        var apkName: String? = null
-        var size = -1L
+        val apks = ArrayList<Asset>()
         for (i in 0 until assets.length()) {
             val a = assets.getJSONObject(i)
             val name = a.getString("name")
             names += name
-            if (apkUrl == null && name.endsWith(".apk", ignoreCase = true)) {
-                apkUrl = a.getString("browser_download_url")
-                apkName = name
-                size = a.optLong("size", -1)
+            if (name.endsWith(".apk", ignoreCase = true)) {
+                apks += Asset(name, a.getString("browser_download_url"), a.optLong("size", -1))
             }
         }
-        return Release(tag, cleanVersion(tag), apkUrl, apkName, size, names, j.optString("html_url", "https://github.com/$user/$repo/releases"))
+        return Release(tag, cleanVersion(tag), apks, names, j.optString("html_url", "https://github.com/$user/$repo/releases"))
     }
 
     /** "v1.2.18" → "1.2.18"、"MercolleDroid-v1.0" → "1.0" */

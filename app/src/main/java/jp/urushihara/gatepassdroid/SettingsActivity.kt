@@ -85,7 +85,7 @@ class SettingsActivity : Activity() {
         // アプリの追加
         content.addView(heading("アプリを追加"))
         val repoEdit = EditText(this).apply {
-            hint = "GitHub の repo 名（例: MercolleDroid）"
+            hint = "repo の URL（https://github.com/ユーザー名/repo名）か ユーザー名/repo名"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             isSingleLine = true
         }
@@ -99,20 +99,22 @@ class SettingsActivity : Activity() {
         content.addView(Button(this).apply {
             text = "追加"
             setOnClickListener {
-                val repo = Store.normalizeRepo(repoEdit.text.toString())
-                if (!Store.isValidRepo(repo)) {
-                    toast("repo 名が正しくありません")
+                val parsed = Store.parseRepo(repoEdit.text.toString())
+                if (parsed == null) {
+                    toast("読めませんでした。https://github.com/ユーザー名/repo名 か ユーザー名/repo名 の形で入れてください")
                     return@setOnClickListener
                 }
+                val (owner, repo) = parsed
                 val name = nameEdit.text.toString().trim().ifBlank { repo }
-                if (Store.add(this@SettingsActivity, AppEntry(repo, name, null))) {
+                // パッケージIDは入れなくてよい（最新の確認・ダウンロード・インストールの時に自動で覚える）
+                if (Store.add(this@SettingsActivity, AppEntry(repo, name, null, owner))) {
                     toast("追加しました: $name")
-                    LogBook.add("一覧に追加: $name（$repo）")
+                    LogBook.add("一覧に追加: $name（${owner ?: Store.user(this@SettingsActivity)}/$repo）")
                     repoEdit.setText("")
                     nameEdit.setText("")
                     renderList()
                 } else {
-                    toast("もう一覧にあります: $repo")
+                    toast("もう一覧にあります: ${owner ?: Store.user(this@SettingsActivity)}/$repo")
                 }
             }
         })
@@ -139,7 +141,8 @@ class SettingsActivity : Activity() {
         listBox.removeAllViews()
         for (e in Store.apps(this)) {
             val label = TextView(this).apply {
-                text = if (e.name != e.repo) "${e.name}（${e.repo}）" else e.repo
+                val where = "${e.ownerOr(Store.user(this@SettingsActivity))}/${e.repo}"
+                text = "${e.name}（$where）"
                 textSize = 15f
                 setTextColor(Color.parseColor("#212121"))
             }
@@ -150,7 +153,7 @@ class SettingsActivity : Activity() {
                         .setTitle("一覧から削除")
                         .setMessage("「${e.name}」を一覧から外します。\n端末に入っているアプリ本体とそのデータはそのまま残ります。")
                         .setPositiveButton("削除") { _, _ ->
-                            Store.remove(this@SettingsActivity, e.repo)
+                            Store.remove(this@SettingsActivity, e.key)
                             LogBook.add("一覧から削除: ${e.name}（${e.repo}）")
                             renderList()
                         }
@@ -210,7 +213,9 @@ class SettingsActivity : Activity() {
             ・Google Play プロテクトが止めた時は「詳細」→「インストールする」を押してください（Google Play に出していない個人用アプリのため）。
             ・ログとエラーはメイン画面の下に全文で出ます。「全コピー」でまとめてコピーできます。作業が終わると「終了」と出ます。
             ・追加した一覧とユーザー名は端末に保存され、ゲートパスを更新しても残ります。一覧から削除しても、端末のアプリ本体とデータは消えません。
-            ・追加したアプリのパッケージ名は、repo の app/build.gradle(.kts) の applicationId から調べます。分からない時は、一度入れると APK から覚えます。
+            ・アプリの追加は、repo の URL（https://github.com/ユーザー名/repo名）を貼り付けるか、「ユーザー名/repo名」を入れて「追加」。Git Getter で取ったアプリもこれで入れられます。repo 名だけの時は、上の GitHub ユーザー名の repo を見ます。
+            ・パッケージID は入れなくて大丈夫です。repo の app/build.gradle(.kts) の applicationId、ダウンロードした APK、インストールの結果から自動で覚えます。分からない間は「未インストール」と出ます。
+            ・「ダウンロード済みを探す」：端末のダウンロードフォルダの APK を新しい順に並べます（ファイル名・アプリ名・バージョン・ダウンロードした日時・大きさ、入っている時は入っているバージョン）。押すと Android のインストール画面が開きます。Android 11 以降は「すべてのファイルへのアクセス」、Android 10 以下は「ストレージ」の許可が要ります。許可しない時や見つからない時は「ファイルを選ぶ」で APK を選んで入れられます。
         """.trimIndent()
     }
 }
