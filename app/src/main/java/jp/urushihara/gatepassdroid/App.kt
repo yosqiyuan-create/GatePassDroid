@@ -44,6 +44,19 @@ class App : Application() {
                 " (API ${android.os.Build.VERSION.SDK_INT}) / ${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL} / $time"
         }
 
+        /**
+         * Android 15 以降は画面が端まで広がる（ステータスバーの下に潜る）ので、その分だけ内側に寄せる。
+         * Android 14 以下は今まで通り（何もしない）。
+         */
+        fun fitSystemBars(v: android.view.View) {
+            if (android.os.Build.VERSION.SDK_INT < 35) return
+            v.setOnApplyWindowInsetsListener { view, insets ->
+                val i = insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.ime())
+                view.setPadding(i.left, i.top, i.right, i.bottom)
+                insets
+            }
+        }
+
         fun saveCrash(c: Context, text: String) {
             c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(KEY_CRASH, text).commit()
         }

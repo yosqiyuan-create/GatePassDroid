@@ -131,6 +131,7 @@ class SettingsActivity : Activity() {
         val scroll = ScrollView(this)
         scroll.addView(content)
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        App.fitSystemBars(root)
         setContentView(root)
     }
 

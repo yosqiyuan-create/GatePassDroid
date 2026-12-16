@@ -189,6 +189,7 @@ class MainActivity : Activity() {
 
         scroll.addView(content)
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        App.fitSystemBars(root)
         return root
     }
 
@@ -248,7 +249,6 @@ class MainActivity : Activity() {
     }
 
     private fun rebuildRows() {
-        builtChangeCount = Store.changeCount
         val old = rows.associateBy { it.entry.repo }
         rows.clear()
         listBox.removeAllViews()
@@ -262,6 +262,8 @@ class MainActivity : Activity() {
             r.installed = installedVersion(r.entry)
             render(r)
         }
+        // 初めて開いた時は Store.apps() が最初の4つを保存して数が進むので、読み終わった後の数を覚える
+        builtChangeCount = Store.changeCount
     }
 
     private fun makeRow(e: AppEntry): Row {
