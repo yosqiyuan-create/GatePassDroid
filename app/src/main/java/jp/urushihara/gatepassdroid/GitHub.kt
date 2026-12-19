@@ -1,7 +1,13 @@
 package jp.urushihara.gatepassdroid
 
+import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.net.HttpURLConnection
 import java.net.URL
 
@@ -26,16 +32,65 @@ object GitHub {
         val jsonVersion: String? = null,
     )
 
-    private fun get(url: String, accept: String = "application/vnd.github+json"): Pair<Int, String> {
+    /** GitHub の回数制限に当たった時。resetAt は解除される時刻（ミリ秒。分からなければ 0） */
+    class RateLimitException(val resetAt: Long, message: String) : IOException(message)
+
+    /** 一度読んだ api.github.com の答えを置く所（App が入れる）。同じ答えなら回数制限に数えられない聞き方をする */
+    @Volatile var cacheDir: File? = null
+
+    private fun cacheFiles(url: String): Pair<File, File>? {
+        val d = cacheDir ?: return null
+        val h = MessageDigest.getInstance("SHA-1").digest(url.toByteArray()).joinToString("") { "%02x".format(it) }
+        val dir = File(d, "http").apply { mkdirs() }
+        return File(dir, "$h.etag") to File(dir, "$h.body")
+    }
+
+    private val timeFmt get() = SimpleDateFormat("HH:mm", Locale.JAPAN)
+
+    /** 回数制限の解除時刻を「15:42 ごろ（あと 23 分）」の形に */
+    fun resetText(resetAt: Long): String {
+        if (resetAt <= 0) return "解除の時刻は分かりません（最大1時間）"
+        val min = ((resetAt - System.currentTimeMillis()) / 60000).coerceAtLeast(0) + 1
+        return "${timeFmt.format(Date(resetAt))} ごろに解除されます（あと約 $min 分）"
+    }
+
+    /**
+     * GET する。api.github.com は前の答えの ETag を付けて聞き、変わっていなければ（304）前の答えを使う
+     * （304 は GitHub の回数制限に数えられない）。回数制限に当たった時は RateLimitException。
+     */
+    internal fun get(url: String, accept: String = "application/vnd.github+json"): Pair<Int, String> {
+        val api = url.startsWith("https://api.github.com/")
+        val cf = if (api) cacheFiles(url) else null
         val c = (URL(url).openConnection() as HttpURLConnection).apply {
             connectTimeout = 15000
             readTimeout = 20000
             setRequestProperty("Accept", accept)
             setRequestProperty("User-Agent", "GatePassDroid")
+            if (cf != null && cf.first.exists() && cf.second.exists()) {
+                try { setRequestProperty("If-None-Match", cf.first.readText()) } catch (_: Throwable) {}
+            }
         }
         try {
             val code = c.responseCode
+            if (code == 304 && cf != null) return 200 to cf.second.readText()
             val body = (if (code in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
+            if (api && (code == 403 || code == 429)) {
+                val remaining = c.getHeaderField("X-RateLimit-Remaining")
+                val reset = c.getHeaderField("X-RateLimit-Reset")?.toLongOrNull()?.let { it * 1000 }
+                val retryAfter = c.getHeaderField("Retry-After")?.toLongOrNull()?.let { System.currentTimeMillis() + it * 1000 }
+                if (code == 429 || remaining == "0" || retryAfter != null || body.contains("rate limit", ignoreCase = true)) {
+                    val at = retryAfter ?: reset ?: 0L
+                    throw RateLimitException(at,
+                        "GitHub の回数制限に当たりました（HTTP $code。トークン無しは1時間に60回まで）。${resetText(at)}。\n" +
+                            "解除の後に「更新を確認」を押してください。\n$url\n$body")
+                }
+            }
+            if (code in 200..299 && cf != null) {
+                val etag = c.getHeaderField("ETag")
+                try {
+                    if (etag != null) { cf.second.writeText(body); cf.first.writeText(etag) }
+                } catch (_: Throwable) {}
+            }
             return code to body
         } finally {
             c.disconnect()
@@ -43,7 +98,7 @@ object GitHub {
     }
 
     private fun rateLimited(code: Int, url: String, body: String) =
-        IOException("GitHub の回数制限に当たりました（HTTP $code）。しばらく（最大1時間）待ってから「更新を確認」を押してください。\n$url\n$body")
+        IOException("GitHub に断られました（HTTP $code）。\n$url\n$body")
 
     /**
      * 最新を調べる（呼んだスレッドで通信する）。
@@ -67,27 +122,63 @@ object GitHub {
         return inRepo ?: throw IOException("repo が見つかりません（HTTP 404）。ユーザー名・repo 名が合っているか、公開 repo かを確かめてください。\nhttps://github.com/$user/$repo")
     }
 
-    /** Releases の最新。リリースが無ければ null */
+    /**
+     * Releases の中で、APK が付いている一番新しい版（下書きは見ない）。
+     * APK が付いたリリースが無ければ、一番新しいリリース（apks は空）。リリースが無ければ null。
+     */
     private fun releaseLatest(user: String, repo: String): Release? {
-        val api = "https://api.github.com/repos/$user/$repo/releases/latest"
+        val api = "https://api.github.com/repos/$user/$repo/releases?per_page=20"
         val (code, body) = get(api)
         if (code == 404) return null
         if (code == 403 || code == 429) throw rateLimited(code, api, body)
         if (code !in 200..299) throw IOException("GitHub のリリースを確認できませんでした（HTTP $code）\n$api\n$body")
-        val j = JSONObject(body)
-        val tag = j.getString("tag_name")
-        val assets = j.getJSONArray("assets")
-        val names = ArrayList<String>()
-        val apks = ArrayList<Asset>()
-        for (i in 0 until assets.length()) {
-            val a = assets.getJSONObject(i)
-            val name = a.getString("name")
-            names += name
-            if (name.endsWith(".apk", ignoreCase = true)) {
-                apks += Asset(name, a.getString("browser_download_url"), a.optLong("size", -1))
+        val arr = JSONArray(body)
+        val all = ArrayList<Release>()
+        for (k in 0 until arr.length()) {
+            val j = arr.getJSONObject(k)
+            if (j.optBoolean("draft", false)) continue
+            val tag = j.getString("tag_name")
+            val assets = j.getJSONArray("assets")
+            val names = ArrayList<String>()
+            val apks = ArrayList<Asset>()
+            for (i in 0 until assets.length()) {
+                val a = assets.getJSONObject(i)
+                val name = a.getString("name")
+                names += name
+                if (name.endsWith(".apk", ignoreCase = true)) {
+                    apks += Asset(name, a.getString("browser_download_url"), a.optLong("size", -1))
+                }
+            }
+            // 版はタグから。タグに数字が無ければ APK のファイル名から
+            val ver = if (Regex("\\d").containsMatchIn(tag)) cleanVersion(tag)
+            else apks.firstNotNullOfOrNull { versionInName(it.name) } ?: tag
+            all += Release(tag, ver, apks, names, j.optString("html_url", "https://github.com/$user/$repo/releases"), "リリース（$user/$repo）")
+        }
+        if (all.isEmpty()) return null
+        val withApk = all.filter { it.apks.isNotEmpty() }
+        val pool = withApk.ifEmpty { all }
+        return pool.reduce { a, b -> if (isNewer(b.version, a.version)) b else a }
+    }
+
+    /**
+     * いくつかの repo（例：Web TV は webtv-android と WebTV）を見て、APK がある一番新しい物を選ぶ。
+     * 回数制限に当たった時はそのまま投げる。
+     */
+    fun latestOf(user: String, repos: List<String>): Release {
+        var best: Release? = null
+        var lastError: Throwable? = null
+        for (r in repos) {
+            val rel = try { latest(user, r) } catch (e: RateLimitException) { throw e } catch (e: Throwable) { lastError = e; continue }
+            val b = best
+            best = when {
+                b == null -> rel
+                b.apks.isEmpty() && rel.apks.isNotEmpty() -> rel
+                rel.apks.isEmpty() -> b
+                isNewer(rel.version, b.version) -> rel
+                else -> b
             }
         }
-        return Release(tag, cleanVersion(tag), apks, names, j.optString("html_url", "https://github.com/$user/$repo/releases"))
+        return best ?: throw (lastError ?: IOException("repo がありません: ${repos.joinToString(", ")}"))
     }
 
     /** repo の version.json の "version"。無ければ null（raw.githubusercontent.com から読むので回数制限に数えられない） */
@@ -152,7 +243,7 @@ object GitHub {
             else "https://raw.githubusercontent.com/$user/$repo/HEAD/$enc"
             Asset(path.substringAfterLast('/'), url, if (size in 0..1023) -1 else size)
         }
-        return Release(version, version, assets, names, "https://github.com/$user/$repo", "repo の中", json)
+        return Release(version, version, assets, names, "https://github.com/$user/$repo", "repo の中（$user/$repo）", json)
     }
 
     /** "v1.2.18" → "1.2.18"、"MercolleDroid-v1.0" → "1.0" */

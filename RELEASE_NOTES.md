@@ -1,3 +1,11 @@
+## ゲートパス v1.2.2
+
+- Web TV（com.urushihara.webtv）を一覧に出す。repo は webtv-android と WebTV の両方の Releases を見て、一番新しい APK を使う
+- パッケージID が com.urushihara. で始まるアプリも自動で一覧に追加（jp.urushihara. もそのまま）
+- Releases は APK が付いている一番新しいリリースを探す
+- 見つけた APK の場所を覚え、インストールの時に GitHub を探し直さない
+- GitHub の回数制限に当たったら、解除の時刻を画面に出す。変わっていない答えは回数に数えられない聞き方をする
+
 ## ゲートパス v1.2.1
 
 - パッケージID と repo 名の対応を最初から入れた（DroidToshokan・DataGuraDroid・GatePassDroid・MercolleDroid・HandDraw）

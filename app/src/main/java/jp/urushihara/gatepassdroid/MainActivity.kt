@@ -71,6 +71,9 @@ class MainActivity : Activity() {
     private lateinit var logView: TextView
     private lateinit var checkButton: Button
     private var builtChangeCount = -1
+    /** GitHub の回数制限の解除時刻（ミリ秒。0＝当たっていない） */
+    private var rateLimitUntil = 0L
+    private lateinit var rateBox: TextView
     private lateinit var dlBox: LinearLayout
     private lateinit var scrollView: ScrollView
     private var dlVisible = false
@@ -101,6 +104,7 @@ class MainActivity : Activity() {
         LogBook.listener = { logView.text = it }
         logView.text = LogBook.text()
         updatePermitBox()
+        updateRateBox()
         if (dlVisible && dlPermAsked) {
             // 「すべてのファイルへのアクセス」の設定画面から戻ってきた
             dlPermAsked = false
@@ -130,7 +134,7 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.WHITE)
         }
 
-        // 上の帯：「ゲートパス by Urushihara v1.2.1」、その下に「更新を確認」「ダウンロード済みを探す」「設定」
+        // 上の帯：「ゲートパス by Urushihara v1.2.2」、その下に「更新を確認」「ダウンロード済みを探す」「設定」
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -190,6 +194,20 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
         }
+        rateBox = TextView(this).apply {
+            visibility = View.GONE
+            textSize = 15f
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#B71C1C"))
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FFEBEE"))
+                setStroke(dp(2), Color.parseColor("#C62828"))
+                cornerRadius = dp(8).toFloat()
+            }
+            setTextIsSelectable(true)
+        }
+        content.addView(rateBox)
         content.addView(permitBox)
         content.addView(dlBox)
         content.addView(listBox)
@@ -452,7 +470,12 @@ class MainActivity : Activity() {
                     GitHub.findPackage(e.ownerOr(user), e.repo)?.let { Store.setPackage(appCtx, e.key, it) }
                 }
             }
-            // 2. タブレットに入っている jp.urushihara.* で一覧に無い物を自動で足す
+            // 1b. 対応表にある別の repo（例：Web TV の WebTV）を入れる
+            for (e in Store.apps(appCtx)) {
+                val alts = e.pkg?.let { AutoApps.KNOWN_ALTS[it] } ?: continue
+                if (!e.repoUnknown && e.alts != alts) Store.setAlts(appCtx, e.key, alts)
+            }
+            // 2. タブレットに入っている jp.urushihara.* と com.urushihara.* で一覧に無い物を自動で足す
             try {
                 AutoApps.addInstalled(appCtx).forEach { LogBook.add("自動で一覧に追加: ${it.name}（${it.pkg}）") }
             } catch (e: Throwable) {
@@ -461,11 +484,15 @@ class MainActivity : Activity() {
             // 3. repo 名が分からない物は、GitHub のユーザーの repo から探す
             for (e in Store.apps(appCtx).filter { it.repoUnknown && it.pkg != null }) {
                 try {
+                    if (rateLimited()) break
                     val repo = AutoApps.findRepo(appCtx, user, e.pkg!!)
                     if (repo != null) {
-                        Store.setRepo(appCtx, e.key, null, repo)
+                        Store.setRepo(appCtx, e.key, null, repo, AutoApps.KNOWN_ALTS[e.pkg] ?: emptyList())
                         LogBook.add("${e.name}（${e.pkg}）の repo 名が分かりました: $user/$repo")
                     }
+                } catch (ex: GitHub.RateLimitException) {
+                    hitRateLimit(ex)
+                    break
                 } catch (ex: Throwable) {
                     LogBook.error("${e.name}（${e.pkg}）の repo 名を探せませんでした", ex)
                 }
@@ -483,7 +510,21 @@ class MainActivity : Activity() {
                 }
                 val owner = e.ownerOr(user)
                 try {
-                    val rel = GitHub.latest(owner, e.repo)
+                    val rel: GitHub.Release
+                    if (rateLimited()) {
+                        // 回数制限の間は GitHub に聞かず、前に見つけた物を出す
+                        val cached = Store.loadRelease(appCtx, e.key)
+                        if (cached == null) {
+                            LogBook.add("${e.name}: GitHub の回数制限中なので確認できません。${GitHub.resetText(rateLimitUntil)}")
+                            main.post { rows.firstOrNull { it.entry.key == e.key }?.let { it.checking = false; it.checkError = true; render(it) } }
+                            continue
+                        }
+                        rel = cached.first
+                        LogBook.add("${e.name}: 回数制限中なので、${fmtTime(cached.second)} に見つけた版を出します")
+                    } else {
+                        rel = GitHub.latestOf(owner, e.repos)
+                        Store.saveRelease(appCtx, e.key, rel)
+                    }
                     main.post {
                         val r = rows.firstOrNull { it.entry.key == e.key } ?: return@post
                         r.latest = rel
@@ -508,23 +549,58 @@ class MainActivity : Activity() {
                         }
                     }
                 } catch (ex: Throwable) {
+                    if (ex is GitHub.RateLimitException) hitRateLimit(ex)
+                    // 前に見つけた物があれば、それを出しておく
+                    val cached = Store.loadRelease(appCtx, e.key)
                     main.post {
                         rows.firstOrNull { it.entry.key == e.key }?.let {
                             it.checking = false
-                            it.checkError = true
+                            it.checkError = cached == null
+                            if (cached != null && it.latest == null) it.latest = cached.first
                             render(it)
                         }
                     }
-                    LogBook.error("${e.name}（$owner/${e.repo}）の最新を確認できませんでした", ex)
+                    LogBook.error("${e.name}（$owner/${e.repos.joinToString(", ")}）の最新を確認できませんでした", ex)
+                    if (cached != null) LogBook.add("${e.name}: ${fmtTime(cached.second)} に見つけた版（${cached.first.version}）を出しておきます")
                 }
             }
             main.post {
                 checkingAll = false
                 checkButton.isEnabled = true
+                updateRateBox()
                 LogBook.add("終了")
             }
         }.start()
     }
+
+    private fun rateLimited(): Boolean = rateLimitUntil > System.currentTimeMillis()
+
+    private fun hitRateLimit(e: GitHub.RateLimitException) {
+        // 解除時刻が分からない時は1時間後とみなす
+        rateLimitUntil = if (e.resetAt > 0) e.resetAt else System.currentTimeMillis() + 3600_000
+        LogBook.add("エラー: " + (e.message ?: "GitHub の回数制限に当たりました"))
+        main.post { updateRateBox() }
+    }
+
+    /** 回数制限の間だけ、解除される時刻を画面の上に出す */
+    private fun updateRateBox() {
+        if (!::rateBox.isInitialized) return
+        if (rateLimited()) {
+            rateBox.text = "GitHub の回数制限中です。${GitHub.resetText(rateLimitUntil)}"
+            rateBox.visibility = View.VISIBLE
+            (rateBox.layoutParams as? LinearLayout.LayoutParams)?.bottomMargin = dp(8)
+            main.removeCallbacks(rateTick)
+            main.postDelayed(rateTick, 30_000)
+        } else {
+            rateBox.visibility = View.GONE
+            main.removeCallbacks(rateTick)
+        }
+    }
+
+    private val rateTick = Runnable { updateRateBox() }
+
+    private fun fmtTime(t: Long): String =
+        if (t <= 0) "前に" else SimpleDateFormat("M/d HH:mm", Locale.JAPAN).format(Date(t))
 
     private fun noApkText(user: String, e: AppEntry, rel: GitHub.Release): String =
         "「${e.name}」は、GitHub のリリースにも repo の中にも APK がありません。止めました。\n" +
@@ -552,9 +628,17 @@ class MainActivity : Activity() {
         r.progressText = "準備中…"
         render(r)
         val user = r.entry.ownerOr(Store.user(this))
+        val known = r.latest?.takeIf { it.apks.isNotEmpty() } ?: Store.loadRelease(this, r.entry.key)?.first?.takeIf { it.apks.isNotEmpty() }
         Thread {
             try {
-                val rel = GitHub.latest(user, r.entry.repo)
+                // 確認の時に見つけた APK の場所を使う（GitHub を探し直さない）。まだ無い時だけ探す
+                val rel = if (known != null) {
+                    LogBook.add("見つけてある最新版 ${known.version}（${known.source}）を使います")
+                    known
+                } else {
+                    if (rateLimited()) throw GitHub.RateLimitException(rateLimitUntil, "GitHub の回数制限中です。${GitHub.resetText(rateLimitUntil)}。解除の後に「更新を確認」を押してください。")
+                    GitHub.latestOf(user, r.entry.repos).also { Store.saveRelease(applicationContext, r.entry.key, it) }
+                }
                 main.post { r.latest = rel; render(r) }
                 if (rel.apks.isEmpty()) {
                     finishRow(r)
@@ -571,6 +655,7 @@ class MainActivity : Activity() {
                     main.post { chooseAsset(r, rel) }
                 }
             } catch (e: Throwable) {
+                if (e is GitHub.RateLimitException) hitRateLimit(e)
                 finishRow(r)
                 LogBook.error("「$name」を入れられませんでした", e)
                 LogBook.add("終了")
@@ -621,12 +706,28 @@ class MainActivity : Activity() {
             val dir = File(cacheDir, "apk").apply { mkdirs() }
             dir.listFiles()?.forEach { it.delete() }  // 前の APK は消す（端末の空きを使い切らないように）
             val apk = File(dir, "${r.entry.repo}.apk")
-            Installer.download(asset.url, asset.size, apk) { p, done ->
+            var a = asset
+            val progress: (Int, Long) -> Unit = { p, done ->
                 r.progress = p
-                r.progressText = if (p >= 0) "ダウンロード中 $p%（${mb(done)} / ${mb(asset.size)}）" else "ダウンロード中（${mb(done)}）"
+                r.progressText = if (p >= 0) "ダウンロード中 $p%（${mb(done)} / ${mb(a.size)}）" else "ダウンロード中（${mb(done)}）"
                 render(r)
             }
-            LogBook.add("ダウンロード完了: ${asset.name}（${mb(apk.length())}）")
+            try {
+                Installer.download(a.url, a.size, apk, progress)
+            } catch (e: java.io.IOException) {
+                // 覚えていた APK の場所が無くなっていた時（新しい版に替わった等）だけ、一度だけ探し直す
+                if (e.message?.contains("（HTTP 404）") != true || rateLimited()) throw e
+                LogBook.add("覚えていた APK の場所が無くなっていたので、GitHub で探し直します")
+                val user = r.entry.ownerOr(Store.user(appCtx))
+                val fresh = GitHub.latestOf(user, r.entry.repos)
+                Store.saveRelease(appCtx, r.entry.key, fresh)
+                main.post { r.latest = fresh; render(r) }
+                a = fresh.apks.firstOrNull { it.name == asset.name } ?: Abi.choose(fresh.apks)
+                    ?: throw java.io.IOException("探し直した最新版 ${fresh.version} に、この端末に合う APK を決められませんでした。もう一度「更新」を押すと一覧から選べます。\n${fresh.apks.joinToString(", ") { it.name }}")
+                LogBook.add("ダウンロード開始: ${a.name}（${mb(a.size)}）\n${a.url}")
+                Installer.download(a.url, a.size, apk, progress)
+            }
+            LogBook.add("ダウンロード完了: ${a.name}（${mb(apk.length())}）")
             main.post { r.progress = -1; r.progressText = "確かめています…"; render(r) }
 
             Abi.checkRuns(apk, name)

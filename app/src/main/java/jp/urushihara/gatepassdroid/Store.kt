@@ -10,7 +10,17 @@ import org.json.JSONObject
  * URL（https://github.com/ユーザー名/repo名）で追加したアプリは owner を持つ（Git Getter で取ったアプリなど）。
  * pkg（パッケージID）は入力しない。repo の build.gradle、ダウンロードした APK、インストールの結果から自動で覚える。
  */
-data class AppEntry(val repo: String, val name: String, val pkg: String?, val owner: String? = null) {
+data class AppEntry(
+    val repo: String,
+    val name: String,
+    val pkg: String?,
+    val owner: String? = null,
+    /** ほかにも同じアプリの APK を置く repo（例：Web TV は webtv-android と WebTV）。一番新しい物を使う */
+    val alts: List<String> = emptyList(),
+) {
+    /** 最新を探す repo（先頭が本来の repo） */
+    val repos: List<String> get() = listOf(repo) + alts.filterNot { it.equals(repo, ignoreCase = true) }
+
     /** 一覧の中で1つに決まる名前（repo 名が分からない物はパッケージID で） */
     val key: String get() = if (repo.isBlank()) "pkg:" + (pkg ?: "") else (owner?.lowercase() ?: "@") + "/" + repo.lowercase()
 
@@ -35,6 +45,7 @@ object Store {
         AppEntry("DataGuraDroid", "データ蔵", "jp.urushihara.datagura"),
         AppEntry("HandDraw", "HandDraw", "jp.urushihara.handdraw"),
         AppEntry("GatePassDroid", "ゲートパス", "jp.urushihara.gatepassdroid"),
+        AppEntry("webtv-android", "Web TV", "com.urushihara.webtv", null, listOf("WebTV")),
     )
 
     /** 一覧が変わるたびに増える（画面を作り直す目印） */
@@ -66,6 +77,7 @@ object Store {
                 o.optString("name", o.getString("repo")),
                 o.optString("pkg", "").ifBlank { null },
                 o.optString("owner", "").ifBlank { null },
+                o.optJSONArray("alts")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList(),
             )
         }
     }
@@ -73,7 +85,8 @@ object Store {
     private fun save(c: Context, list: List<AppEntry>, bump: Boolean = true) {
         val arr = JSONArray()
         list.forEach {
-            arr.put(JSONObject().put("repo", it.repo).put("name", it.name).put("pkg", it.pkg ?: "").put("owner", it.owner ?: ""))
+            arr.put(JSONObject().put("repo", it.repo).put("name", it.name).put("pkg", it.pkg ?: "").put("owner", it.owner ?: "")
+                .put("alts", JSONArray(it.alts)))
         }
         prefs(c).edit().putString(KEY_APPS, arr.toString()).commit()
         if (bump) changeCount++
@@ -130,15 +143,56 @@ object Store {
         save(c, apps(c) + entries)
     }
 
+    /** 同じアプリの APK を置くほかの repo を入れる（パッケージID の対応表から） */
+    fun setAlts(c: Context, key: String, alts: List<String>) {
+        val list = apps(c)
+        if (list.none { it.key == key && it.alts != alts }) return
+        save(c, list.map { if (it.key == key) it.copy(alts = alts) else it }, bump = false)
+    }
+
+    // ---------- 見つけた最新版（APK の場所）を覚えておく ----------
+    private const val KEY_REL = "release:"
+
+    /** 見つけた最新版を覚える（インストールの時に GitHub を探し直さないため） */
+    fun saveRelease(c: Context, key: String, r: GitHub.Release) {
+        val o = JSONObject()
+            .put("tag", r.tag).put("version", r.version).put("page", r.pageUrl).put("source", r.source)
+            .put("json", r.jsonVersion ?: "").put("at", System.currentTimeMillis())
+            .put("names", JSONArray(r.assetNames))
+            .put("apks", JSONArray().apply { r.apks.forEach { put(JSONObject().put("name", it.name).put("url", it.url).put("size", it.size)) } })
+        prefs(c).edit().putString(KEY_REL + key, o.toString()).apply()
+    }
+
+    /** 覚えている最新版と、見つけた時刻。無ければ null */
+    fun loadRelease(c: Context, key: String): Pair<GitHub.Release, Long>? = try {
+        prefs(c).getString(KEY_REL + key, null)?.let { s ->
+            val o = JSONObject(s)
+            val a = o.getJSONArray("apks")
+            val n = o.optJSONArray("names") ?: JSONArray()
+            GitHub.Release(
+                o.getString("tag"), o.getString("version"),
+                (0 until a.length()).map { a.getJSONObject(it).let { x -> GitHub.Asset(x.getString("name"), x.getString("url"), x.optLong("size", -1)) } },
+                (0 until n.length()).map { n.getString(it) },
+                o.optString("page"), o.optString("source", "リリース"), o.optString("json", "").ifBlank { null },
+            ) to o.optLong("at", 0)
+        }
+    } catch (_: Throwable) {
+        null
+    }
+
+    fun forgetRelease(c: Context, key: String) {
+        prefs(c).edit().remove(KEY_REL + key).apply()
+    }
+
     /** repo 名が分かった時に入れる */
-    fun setRepo(c: Context, key: String, owner: String?, repo: String) {
+    fun setRepo(c: Context, key: String, owner: String?, repo: String, alts: List<String> = emptyList()) {
         val list = apps(c)
         val u = user(c)
         val o = if (owner == null || owner.equals(u, ignoreCase = true)) null else owner
         // 同じ repo が既に一覧にあれば、自動で足した方は消す
         val target = list.firstOrNull { it.key == key } ?: return
         val dup = list.any { it !== target && it.repo.equals(repo, true) && it.ownerOr(u).equals(o ?: u, true) }
-        save(c, if (dup) list.filterNot { it.key == key } else list.map { if (it.key == key) it.copy(repo = repo, owner = o) else it })
+        save(c, if (dup) list.filterNot { it.key == key } else list.map { if (it.key == key) it.copy(repo = repo, owner = o, alts = alts) else it })
     }
 
     /** パッケージ名が分かった時に覚えておく */

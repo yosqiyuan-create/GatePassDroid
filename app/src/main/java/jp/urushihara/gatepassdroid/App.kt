@@ -13,6 +13,7 @@ import java.util.Locale
 class App : Application() {
     override fun onCreate() {
         super.onCreate()
+        GitHub.cacheDir = cacheDir
         val previous = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { t, e ->
             // アプリが落ちた時も、次に開いた時にエラーの全文を出す
